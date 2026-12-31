@@ -17,6 +17,9 @@ Use this guide in PowerShell from the **mlops_project** folder. See [Model and v
 | [9. Prometheus instrumentation](#9-instrument-fastapi-with-prometheus) | Measure HTTP traffic, latency and predictions |
 | [10. Local metrics tests](#10-test-prometheus-instrumentation-locally) | Verify counter changes for valid and invalid batches |
 | [11. Interview endpoint validation](#11-validate-the-running-api) | Run functional and load checks, then inspect the JSON report |
+| [12. Docker image](#12-package-the-service-with-docker) | Review the build context and image |
+| [13. Container testing](#13-test-the-docker-container) | Validate the mounted baseline |
+| [14. Release gate](#14-build-the-release-gate) | Score both candidates without switching the live model |
 
 ## 1. Prepare the environment
 
@@ -997,8 +1000,308 @@ A later deployment script can use the exit code to retain a validated deployment
 - [ ] The full report shows 100 requests, concurrency 8, zero errors and P95 below 300 ms.
 - [ ] The full validator exits with code `0`.
 
-## Next phases
+## 12. Package the service with Docker
 
-1. **Step 12 — Dockerization.** Create a Dockerfile and `.dockerignore`, include `local_inference.py` in the build context, mount the model read-only, bind Uvicorn to `0.0.0.0` inside Docker, publish port 8080 and configure automatic restart. Repeat Step 11 against the container.
-2. Implement the ROC AUC release gate, deployment with automatic rollback, two Prometheus alerts and `NOTES.md`.
-3. Practice Git, Terraform and CI/CD separately after the local interview exercise.
+The [Dockerfile](Dockerfile) and [.dockerignore](.dockerignore) already exist. Review them here. If your baseline container is still running, skip to [Step 14](#14-build-the-release-gate) after confirming its identity.
+
+| Saved baseline run | Checks passed | Failures / warnings | Requests / concurrency | Errors | P95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Local Python](validation_report.json) | 10 | 0 / 0 | 100 / 8 | 0 | 16.8 ms |
+| [Docker](docker_validation_report.json) | 10 | 0 / 0 | 100 / 8 | 0 | 20.2 ms |
+
+Both reports record model `1.0.0`. These are earlier measurements. Confirm the current deployment with `/v1/model`.
+
+### A. Check the Docker engine
+
+Run PowerShell in the project root with the virtual environment activated. Use Linux containers.
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+.\.venv\Scripts\Activate.ps1
+docker version
+docker info
+docker ps -a
+```
+
+If the client cannot reach the server, start Docker Desktop and wait for the engine. If Docker is new to this machine, `docker run --rm hello-world` verifies a basic pull and run.
+
+### B. Review the build context
+
+The final dot in `docker build` selects the project root. This includes both `local_inference.py` and `service/app.py`. Docker applies these exclusions before sending files to the builder.
+
+```dockerignore
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Git
+.git/
+.gitignore
+
+# IDE
+.vscode/
+.idea/
+
+# Environment variables
+.env
+.env.*
+
+# Model artifacts
+models/
+*.onnx
+*.pkl
+
+# Datasets
+data/
+*.csv
+*.jsonl
+
+# Local testing and validation
+tools/
+golden_validation.py
+local_inference_*.py
+validation_report.json
+
+# Deployment and monitoring
+observability/
+gate.py
+deploy.py
+release_policy.json
+
+# Documentation
+*.md
+
+# Other files
+CHECKSUMS.sha256
+*.log
+```
+
+`.gitignore` controls Git tracking. `.dockerignore` controls the build context. Consider adding `*_validation_report.json` to exclude Docker reports too. The explicit `COPY` commands below already keep reports out of the image.
+
+### C. Understand the image
+
+```dockerfile
+FROM python:3.12-slim
+
+LABEL description="Transaction Risk Scoring API"
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MODEL_DIR=/models/current
+
+COPY service/requirements.txt ./requirements.txt
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY local_inference.py ./
+
+COPY service/app.py ./service/app.py
+
+RUN useradd --create-home --uid 10001 appuser
+
+USER appuser
+
+EXPOSE 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+
+CMD ["python", "-m", "uvicorn", "service.app:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+| Instruction | Reason |
+| --- | --- |
+| `FROM` and `WORKDIR` | Provide Python 3.12 and make imports resolve from `/app` |
+| `ENV` | Disable bytecode writes, flush logs promptly and select the mounted model directory |
+| `COPY` and `RUN pip install` | Cache dependencies separately from frequently changed application code |
+| `USER` | Run inference as UID 10001. The mounted files must be readable by this user |
+| `EXPOSE` | Document port 8080. Publish it when starting the container |
+| `HEALTHCHECK` | Probe `/healthz` every 30 seconds with a startup grace period and three retries |
+| `CMD` | Bind Uvicorn to all container interfaces so the published port works |
+
+Docker health status reports probe failures. The restart policy handles process exits. A running process marked unhealthy needs separate recovery logic.
+
+### D. Build the application image
+
+```powershell
+docker build -t txn-risk-api:1.0.0 .
+docker image ls txn-risk-api
+docker image history txn-risk-api:1.0.0
+```
+
+The image tag identifies the application. All three compatible ONNX versions can use this same image. The host runs the release gate and validator, so scikit-learn stays in the host environment.
+
+## 13. Test the Docker container
+
+### A. Start the baseline once
+
+Stop any host Uvicorn process with **Ctrl+C**. If `docker ps -a` already shows `txn-risk-scorer`, inspect it before continuing. Run the following only for a fresh container.
+
+```powershell
+$modelVersion = '1.0.0'
+$modelPath = (Resolve-Path ".\models\$modelVersion").Path
+docker run -d `
+    --name txn-risk-scorer `
+    --restart unless-stopped `
+    -p 127.0.0.1:8080:8080 `
+    --mount "type=bind,source=$modelPath,target=/models/current,readonly" `
+    -e MODEL_DIR=/models/current `
+    txn-risk-api:1.0.0
+```
+
+The bind mount supplies the matching model and card. The host publishes port 8080 only on loopback for local practice. The model directory is read-only inside the container.
+
+### B. Inspect the running service
+
+```powershell
+docker ps
+docker logs txn-risk-scorer
+docker exec txn-risk-scorer ls -l /models/current
+docker exec txn-risk-scorer whoami
+docker exec txn-risk-scorer printenv MODEL_DIR
+docker inspect --format '{{.State.Health.Status}}' txn-risk-scorer
+docker inspect --format '{{.HostConfig.RestartPolicy.Name}}' txn-risk-scorer
+```
+
+Expect `appuser`, `/models/current`, `healthy` after the first successful probe, and `unless-stopped`. If the container repeatedly exits, inspect the logs for missing files, permission errors or a failed checksum.
+
+### C. Exercise the four endpoints and repeat the validator
+
+```powershell
+$base = 'http://127.0.0.1:8080'
+Invoke-RestMethod "$base/healthz"
+Invoke-RestMethod "$base/v1/model"
+$body = Get-Content .\data\sample_request.json -Raw
+Invoke-RestMethod "$base/v1/predict" -Method Post -ContentType 'application/json' -Body $body | ConvertTo-Json -Depth 10
+(Invoke-WebRequest -UseBasicParsing "$base/metrics").Content -split "\n" | Select-String '^http_requests_total|^model_predictions_total'
+python .\tools\validate_endpoint.py --base-url $base --json-report docker_validation_report.json
+$LASTEXITCODE
+Get-Content .\docker_validation_report.json -Raw | ConvertFrom-Json | Format-List
+```
+
+Proceed when the validator exits with `0` and the live model is `1.0.0`. Keep the container running.
+
+## 14. Build the release gate
+
+**Interview Part 2.** Create `gate.py` in the project root. The examples from here onward are for you to implement. Keep the supplied policy, models, data and validator unchanged.
+
+The golden test measures inference correctness. This gate measures ranking quality on the same 2,000 labeled accounts for every version. Use the continuous high-risk score. Binary labels lose the ordering needed for ROC AUC.
+
+| Rule from [release_policy.json](release_policy.json) | Decision |
+| --- | --- |
+| Candidate AUC below 0.85 | Block |
+| Current AUC minus candidate AUC greater than 0.02 | Block even if the minimum was met |
+| Both limits met, including equality | Promote |
+| Confirmed first deployment with no live model | Apply only the minimum |
+| Unknown live version, invalid artifact or unreadable evaluation data | Stop and investigate |
+
+### A. Implement gate.py
+
+```python
+import argparse
+import csv
+import json
+import math
+from urllib.request import urlopen
+
+from sklearn.metrics import roc_auc_score
+
+from local_inference import ROOT, load_model, predict
+
+BASE = "http://127.0.0.1:8080"
+VERSIONS = ("1.0.0", "1.1.0", "1.2.0")
+
+
+def live_model():
+    with urlopen(BASE + "/v1/model", timeout=5) as response:
+        return json.load(response)
+
+
+def evaluate(version, rows, labels, live=None):
+    if version not in VERSIONS:
+        raise ValueError("Unrecognized model version")
+    session, card = load_model(ROOT / "models" / version)
+    if card["model_version"] != version or card["model_name"] != "txn-risk-scorer":
+        raise ValueError("Model identity mismatch")
+    if live and (live["sha256"] != card["artifact"]["sha256"]
+                 or live["model_name"] != card["model_name"]):
+        raise ValueError("Live artifact differs from the local reference")
+    _, scores = predict(session, card, rows)
+    auc = float(roc_auc_score(labels, scores))
+    if not math.isfinite(auc):
+        raise ValueError("Invalid AUC")
+    return auc
+
+
+def decide(version, live):
+    policy = json.loads((ROOT / "release_policy.json").read_text())
+    with (ROOT / policy["eval_dataset"]).open(newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    labels = [int(row.pop(policy["label_column"])) for row in rows]
+    candidate = evaluate(version, rows, labels)
+    minimum = policy["min_roc_auc"]
+    allowed = candidate >= minimum
+    reason = f"AUC={candidate:.6f} minimum={minimum}"
+    if live is not None:
+        current = live["model_version"]
+        baseline = evaluate(current, rows, labels, live)
+        limit = policy["max_roc_auc_drop_vs_current"]
+        drop = baseline - candidate
+        allowed = allowed and candidate >= baseline - limit
+        reason += f" live={current} AUC={baseline:.6f} drop={drop:.6f} max={limit}"
+    else:
+        reason += " first deployment"
+    print("PROMOTE" if allowed else "BLOCK", version, reason, flush=True)
+    return allowed
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("version", choices=VERSIONS)
+    parser.add_argument("--initial", action="store_true",
+                        help="Use only when no model is deployed")
+    args = parser.parse_args()
+    try:
+        live = None if args.initial else live_model()
+        allowed = decide(args.version, live)
+    except Exception as error:
+        print("BLOCK", args.version, str(error).replace("\n", " "))
+        allowed = False
+    raise SystemExit(0 if allowed else 1)
+```
+
+`csv.DictReader` yields strings. Your existing `predict()` builds a numeric `float32` matrix in card order and returns the positive-class scores. Compare the full AUC values before formatting them for display. A negative drop means an improvement.
+
+### B. Compare both candidates against the same live baseline
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+python .\gate.py 1.1.0
+$LASTEXITCODE
+python .\gate.py 1.2.0
+$LASTEXITCODE
+```
+
+Copy both output lines into your notes **before** deploying. Exit `0` allows deployment and `1` blocks it. Use `--initial` only for a confirmed empty environment. A connection failure alone cannot establish that nothing is deployed.
+
+Choose the highest-AUC eligible version, including the baseline. If the baseline remains best, keep it live.
+
+### C. Record the verdicts and stop here
+
+| Candidate | Live version | Candidate AUC | Live AUC | Drop | Verdict and reason |
+| --- | --- | --- | --- | --- | --- |
+| 1.1.0 | 1.0.0 | | | | |
+| 1.2.0 | 1.0.0 | | | | |
+
+- [ ] Both candidates were scored against the same live model and evaluation rows.
+- [ ] Each verdict includes the measured AUC and applicable thresholds.
+- [ ] Exit codes match the verdicts. Investigate any operational error before treating it as a quality failure.
+- [ ] Query `/v1/model` again and confirm that version `1.0.0` is still live. The gate makes no deployment changes.
