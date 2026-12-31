@@ -1,3 +1,4 @@
+# This is upto the step  SHA-256 model integrity verification
 import json
 from pathlib import Path
 
@@ -6,6 +7,8 @@ import onnxruntime as ort
 
 import argparse
 parser = argparse.ArgumentParser()
+
+import hashlib
 
 parser.add_argument(
     "--version",
@@ -24,6 +27,15 @@ MODEL_PATH = MODEL_DIR / "model.onnx"
 MODEL_CARD_PATH = MODEL_DIR / "model_card.json"
 SAMPLE_REQUEST_PATH = ROOT / "data" / "sample_request.json"
 
+def calculate_sha256(file_path: Path) -> str:
+    sha256 = hashlib.sha256()
+
+    with open(file_path, "rb") as file:
+        for chunk in iter(lambda: file.read(8192), b""):
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+
 # Read the model card
 with open(MODEL_CARD_PATH) as file:
     model_card = json.load(file)
@@ -33,6 +45,22 @@ print("Model Version:", model_card["model_version"])
 print("Input:", model_card["input"]["tensor_name"])
 print("Data Type:", model_card["input"]["dtype"])
 print("Shape:", model_card["input"]["shape"])
+
+# Compare the checksums
+expected_sha256 = model_card["artifact"]["sha256"]
+# expected_sha256 = "invalid_checksum_for_testing"
+
+actual_sha256 = calculate_sha256(MODEL_PATH)
+
+print("Expected SHA256:", expected_sha256)
+print("Actual SHA256:", actual_sha256)
+
+if expected_sha256 != actual_sha256:
+    raise ValueError(
+        f"Model integrity verification failed for {MODEL_VERSION}"
+    )
+
+print("Model integrity verification successful")
 
 # Load the ONNX model
 session = ort.InferenceSession(
@@ -103,3 +131,5 @@ print("Probabilities:", probabilities)
 risk_scores = probabilities[:, 1]
 
 print("Risk Scores:", risk_scores.round(4))
+
+# Test the failure scenario

@@ -301,3 +301,166 @@ Release gate	⏳
 Deployment and rollback	⏳
 Prometheus	⏳
 Once you share your inference output, we will implement SHA-256 model integrity verification, which is a mandatory startup requirement in the interview.
+
+
+Avoid hardcoding the model version
+Currently, you have:
+MODEL_VERSION = "1.2.0"
+Let's make it configurable through command-line arguments.
+
+Add this import:
+import argparse
+Replace your hardcoded version with:
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+    "--version",
+    type=str,
+    default="1.0.0",
+    choices=["1.0.0", "1.1.0", "1.2.0"]
+)
+
+args = parser.parse_args()
+
+MODEL_VERSION = args.version
+Now you can execute:
+python local_inference.py --version 1.0.0
+python local_inference.py --version 1.1.0
+python local_inference.py --version 1.2.0
+This approach will also help when you implement gate.py and deploy.py.
+2. Next step — SHA-256 model integrity verification
+This is a mandatory interview requirement.
+
+The README specifies that the service must verify the model fingerprint during startup and refuse to start if the fingerprint doesn't match.
+Why do we need this?
+Imagine the Data Science team delivers a model, but during deployment:
+- The model becomes corrupted.
+- An incorrect model version is downloaded.
+- Someone accidentally replaces the model file.
+- The artifact changes during transfer.
+You want to detect this before serving predictions.
+
+This is similar to verifying an artifact checksum in a DevOps pipeline.
+How it works
+       model_card.json             model.onnx
+              │                        │
+              ▼                        ▼
+       Expected SHA-256         Calculate SHA-256
+              │                        │
+              └──────────┬─────────────┘
+                         │
+                      Compare
+                         │
+                 ┌───────┴───────┐
+                MATCH         MISMATCH
+                  │               │
+             Load Model      Stop Execution
+Step 1 — Import hashlib
+Add the following import to local_inference.py:
+import hashlib
+hashlib is part of Python's standard library. No additional installation is required.
+Step 2 — Create a checksum function
+Add this function after your imports.
+def calculate_sha256(file_path: Path) -> str:
+    sha256 = hashlib.sha256()
+
+    with open(file_path, "rb") as file:
+        for chunk in iter(lambda: file.read(8192), b""):
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+Understand each operation
+Code	Purpose
+hashlib.sha256()	Initialize SHA-256 computation
+"""rb"""	Read the model as binary data
+file.read(8192)	Read 8 KB at a time
+"b"""""	Detect the end of the file
+sha256.update(chunk)	Process each chunk
+hexdigest()	Return the checksum as a hexadecimal string
+Reading in chunks also works efficiently for large ML model artifacts.
+Step 3 — Compare the checksums
+Insert this block after reading model_card.json and before creating InferenceSession.
+expected_sha256 = model_card["artifact"]["sha256"]
+
+actual_sha256 = calculate_sha256(MODEL_PATH)
+
+print("Expected SHA256:", expected_sha256)
+print("Actual SHA256:", actual_sha256)
+
+if expected_sha256 != actual_sha256:
+    raise ValueError(
+        f"Model integrity verification failed for {MODEL_VERSION}"
+    )
+
+print("Model integrity verification successful")
+Your execution flow should now be:
+Read model card
+       ↓
+Calculate SHA-256
+       ↓
+Verify SHA-256
+       ↓
+Load ONNX model
+       ↓
+Prepare input features
+       ↓
+Generate predictions
+       ↓
+Extract risk scores
+Step 4 — Verify independently using PowerShell
+You can also calculate the checksum directly.
+Get-FileHash .\models\1.0.0\model.onnx -Algorithm SHA256
+Compare this with:
+(Get-Content .\models\1.0.0\model_card.json -Raw | ConvertFrom-Json).artifact.sha256
+For version 1.0.0, the expected checksum is:
+0960c52f8105da3477b915008a1769f44c5f07079ae24e2c015a62fe8437b922
+PowerShell may display uppercase hexadecimal characters. The checksum is equivalent.
+Step 5 — Test the failure scenario
+Temporarily change the expected checksum variable in your Python script:
+expected_sha256 = "invalid_checksum_for_testing"
+Run:
+python local_inference.py
+Expected behaviour:
+ValueError: Model integrity verification failed for 1.0.0
+The model should never reach InferenceSession.
+
+Restore the original checksum assignment after testing.
+
+Do not modify the supplied model.onnx or model_card.json files.
+3. What comes after checksum verification?
+Our next topic will be Golden Dataset Validation.
+
+You already have:
+models/1.0.0/golden.jsonl
+Each model version contains 127 known test cases with expected predictions.
+
+We will validate:
+- Every predicted label matches the expected label.
+- Every risk score matches within an absolute tolerance of 0.0001.
+- All 127 records pass.
+There are three different types of validation in this interview.
+Validation	Question answered
+SHA-256 verification	Is this the expected model artifact?
+Golden dataset validation	Is the model producing the expected predictions?
+ROC AUC release gate	Is the model good enough to deploy?
+Understanding these three distinctions is important for your MLOps interview.
+Progress tracker
+Phase	Status
+Environment setup	✅ Completed
+Local inference implementation	✅ Code reviewed
+Dynamic model version selection	🟡 Current
+SHA-256 verification	🟡 Current
+Golden dataset validation	⏳ Next
+Refactor into reusable Python functions	⏳
+FastAPI and Pydantic	⏳
+Dockerization	⏳
+Release gate	⏳
+Deployment and rollback	⏳
+Prometheus monitoring	⏳
+Terraform and CI/CD	⏳ Additional practice
+Your current assignment: Implement the two code corrections and SHA-256 verification, then test all three model versions, including the checksum failure scenario.
+Work locallyLocal
+
+
+Ask for approval
+GPT-6.3 Astra LightGPT-6.3 Astra Light    IDE context
