@@ -4,9 +4,21 @@ from pathlib import Path
 import numpy as np
 import onnxruntime as ort
 
+import argparse
+parser = argparse.ArgumentParser()
+
+parser.add_argument(
+    "--version",
+    type=str,
+    default="1.0.0",
+    choices=["1.0.0", "1.1.0", "1.2.0"]
+)
+
+args = parser.parse_args()
+
 # Define model paths
 ROOT = Path(__file__).resolve().parent
-MODEL_VERSION = "1.0.0"
+MODEL_VERSION = args.version
 MODEL_DIR = ROOT / "models" / MODEL_VERSION
 MODEL_PATH = MODEL_DIR / "model.onnx"
 MODEL_CARD_PATH = MODEL_DIR / "model_card.json"
@@ -21,3 +33,73 @@ print("Model Version:", model_card["model_version"])
 print("Input:", model_card["input"]["tensor_name"])
 print("Data Type:", model_card["input"]["dtype"])
 print("Shape:", model_card["input"]["shape"])
+
+# Load the ONNX model
+session = ort.InferenceSession(
+    str(MODEL_PATH),
+    providers=["CPUExecutionProvider"]
+)
+
+print("Model loaded successfully")
+
+# Inspect model inputs and outputs
+for input_info in session.get_inputs():
+    print("Input Name:", input_info.name)
+    print("Input Shape:", input_info.shape)
+    print("Input Type:", input_info.type)
+
+for output_info in session.get_outputs():
+    print("Output Name:", output_info.name)
+    print("Output Shape:", output_info.shape)
+    print("Output Type:", output_info.type)
+
+# Read sample request
+with open(SAMPLE_REQUEST_PATH) as file:
+    request = json.load(file)
+
+instances = request["instances"]
+
+print("Number of records:", len(instances))
+print(instances)
+
+# Extract feature order, This is a particularly important MLOps concept.
+feature_order = sorted(
+    model_card["input"]["feature_order"],
+    key=lambda feature: feature["index"]
+)
+
+feature_names = [
+    feature["name"]
+    for feature in feature_order
+]
+
+print("Feature Names:", feature_names)
+
+# Convert JSON into a NumPy array
+features = np.array(
+    [
+        [instance[name] for name in feature_names]
+        for instance in instances
+    ],
+    dtype=np.float32
+)
+
+print("Features:", features)
+print("Shape:", features.shape)
+print("Data Type:", features.dtype)
+
+# Generate predictions
+input_name = model_card["input"]["tensor_name"]
+
+labels, probabilities = session.run(
+    None,
+    {input_name: features}
+)
+
+print("Labels:", labels)
+print("Probabilities:", probabilities)
+
+# Extract risk scores
+risk_scores = probabilities[:, 1]
+
+print("Risk Scores:", risk_scores.round(4))
