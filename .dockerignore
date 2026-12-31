@@ -1,0 +1,50 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Git
+.git/
+.gitignore
+
+# IDE
+.vscode/
+.idea/
+
+# Environment variables
+.env
+.env.*
+
+# Model artifacts
+models/
+*.onnx
+*.pkl
+
+# Datasets
+data/
+*.csv
+*.jsonl
+
+# Local testing and validation
+tools/
+golden_validation.py
+local_inference_*.py
+validation_report.json
+
+# Deployment and monitoring
+observability/
+gate.py
+deploy.py
+release_policy.json
+
+# Documentation
+*.md
+
+# Other files
+CHECKSUMS.sha256
+*.log

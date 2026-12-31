@@ -1,0 +1,69 @@
+{
+  "base_url": "http://127.0.0.1:8080",
+  "model_version": "1.0.0",
+  "passed": 10,
+  "failed": 0,
+  "warnings": 0,
+  "load": {
+    "requests": 100,
+    "concurrency": 8,
+    "errors": 0,
+    "rps": 521.0,
+    "p50_ms": 14.4,
+    "p95_ms": 16.8,
+    "p99_ms": 17.6,
+    "mean_ms": 14.5
+  },
+  "checks": [
+    {
+      "status": "PASS",
+      "check": "GET /healthz returns 200",
+      "detail": ""
+    },
+    {
+      "status": "PASS",
+      "check": "GET /v1/model returns model identity",
+      "detail": "txn-risk-scorer 1.0.0"
+    },
+    {
+      "status": "PASS",
+      "check": "Served model sha256 matches the model card",
+      "detail": ""
+    },
+    {
+      "status": "PASS",
+      "check": "Prediction response schema",
+      "detail": ""
+    },
+    {
+      "status": "PASS",
+      "check": "Golden set matches within 0.0001",
+      "detail": "127 rows, mixed batch sizes"
+    },
+    {
+      "status": "PASS",
+      "check": "X-Request-ID is echoed (optional)",
+      "detail": ""
+    },
+    {
+      "status": "PASS",
+      "check": "Invalid input is rejected with 4xx",
+      "detail": "10 cases"
+    },
+    {
+      "status": "PASS",
+      "check": "NaN and Infinity are rejected with 4xx (bonus)",
+      "detail": ""
+    },
+    {
+      "status": "PASS",
+      "check": "Metrics endpoint serves Prometheus exposition format",
+      "detail": "67 samples"
+    },
+    {
+      "status": "PASS",
+      "check": "Light load: p95 under 300 ms (client side)",
+      "detail": "100 requests, concurrency 8, 521.0 req/s, p50 14.4 ms, p95 16.8 ms, p99 17.6 ms, errors 0"
+    }
+  ]
+}

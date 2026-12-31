@@ -16,6 +16,7 @@ Use this guide in PowerShell from the **mlops_project** folder. See [Model and v
 | 8. Local API tests | Check health, identity, predictions, invalid input and version switching |
 | [9. Prometheus instrumentation](#9-instrument-fastapi-with-prometheus) | Measure HTTP traffic, latency and predictions |
 | [10. Local metrics tests](#10-test-prometheus-instrumentation-locally) | Verify counter changes for valid and invalid batches |
+| [11. Interview endpoint validation](#11-validate-the-running-api) | Run functional and load checks, then inspect the JSON report |
 
 ## 1. Prepare the environment
 
@@ -894,17 +895,110 @@ Expect `request-123`. This sends one more valid request. Starting from zero with
 - [ ] The response echoes the request ID.
 - [ ] Repeated metrics scrapes leave the prediction counts unchanged.
 
+## 11. Validate the running API
+
+Run the supplied [endpoint validator](tools/validate_endpoint.py) unchanged. It sends HTTP requests to the same service a client would use. Keep the baseline running in Terminal 1 while you perform the checks in Terminal 2.
+
+| Check | Local golden validation | Interview endpoint validator |
+| --- | --- | --- |
+| Prediction path | Calls ONNX through `predict()` | Sends requests to `/v1/predict` |
+| Reference cases | Uses the version you select | Reads the live version from `/v1/model` and selects its golden file |
+| Additional coverage | Isolates inference errors | Checks health, identity, HTTP responses, input validation, metrics and latency |
+
+### Terminal 1 — Start the baseline without reload
+
+Press **Ctrl+C** to stop the Step 10 server. Start a single worker without `--reload` so edits cannot restart the process during the load test.
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+.\.venv\Scripts\Activate.ps1
+$env:MODEL_DIR = (Resolve-Path .\models\1.0.0).Path
+python -m uvicorn service.app:app --host 127.0.0.1 --port 8080
+```
+
+Wait for `Application startup complete`.
+
+### Terminal 2 — Check the target and available options
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+.\.venv\Scripts\Activate.ps1
+$base = 'http://127.0.0.1:8080'
+Invoke-RestMethod "$base/v1/model"
+python .\tools\validate_endpoint.py --help
+```
+
+Confirm the live version is `1.0.0`. The validator can pass against another supplied version if its predictions match that version's golden file.
+
+### A. Run functional checks first
+
+```powershell
+python .\tools\validate_endpoint.py --base-url $base --requests 0
+$LASTEXITCODE
+```
+
+`--requests 0` skips only the load test. The functional checks still send traffic and change the metrics from Step 10.
+
+| Check | Expected behaviour |
+| --- | --- |
+| Health | `/healthz` returns HTTP 200 |
+| Model identity | `/v1/model` reports the name, version and matching SHA-256 |
+| Prediction schema | The response contains the required fields and types |
+| Golden cases | All 127 labels match and absolute risk score error is at most 0.0001 |
+| Invalid requests | Bad inputs return 4xx responses |
+| Metrics | `/metrics` serves Prometheus text format. Keep Step 10 for checking the actual counter values |
+| Optional request ID | The response echoes `X-Request-ID` |
+| Bonus numerical validation | NaN and infinity produce 4xx responses |
+
+If health fails, inspect the Uvicorn logs first. The validator skips later checks when it cannot reach a healthy service. Fix the earliest failure and repeat this run.
+
+### B. Run the complete interview check
+
+```powershell
+python .\tools\validate_endpoint.py --base-url $base
+$LASTEXITCODE
+```
+
+The default load test sends **100 requests with 8 concurrent clients**. Aim for **zero request errors and client-side P95 below 300 ms**. For 100 successful requests sorted from fastest to slowest, P95 is the 95th time. A P95 of 65 ms means at least 95 requests finished within 65 ms.
+
+The report also includes P50, P99, mean latency and requests per second. Client timings include the HTTP round trip, so they can differ from the middleware histogram.
+
+### C. Save and inspect a JSON report
+
+This command performs another full run. You can use it instead of B if you want a report on the first full run.
+
+```powershell
+python .\tools\validate_endpoint.py --base-url $base --json-report .\validation_report.json
+$validationExit = $LASTEXITCODE
+$validationExit
+```
+
+Capture the exit code immediately. Confirm the run wrote a fresh report before reading it, especially if the command exited unexpectedly.
+
+```powershell
+$report = Get-Content .\validation_report.json -Raw | ConvertFrom-Json
+$report | Select-Object base_url, model_version, passed, failed, warnings
+$report.load | Format-List
+$report.checks | Where-Object { $_.status -ne 'PASS' } | Format-List
+```
+
+| Result | Interpretation | Action |
+| --- | --- | --- |
+| Exit `0` | No failed checks. Warnings can still appear | Review warnings and confirm the load test ran |
+| Exit `1` with reported failures | At least one required check failed | Inspect `checks` and the service logs, then rerun |
+| Execution error or missing report | Validation is incomplete | Verify the command, environment and service before proceeding |
+
+A later deployment script can use the exit code to retain a validated deployment or restore the previous version on failure. The validator itself does not switch models.
+
+### Completion checklist
+
+- [ ] The model endpoint identifies `txn-risk-scorer` and the report confirms version `1.0.0`.
+- [ ] All required checks pass and any warnings have been reviewed.
+- [ ] The full report shows 100 requests, concurrency 8, zero errors and P95 below 300 ms.
+- [ ] The full validator exits with code `0`.
+
 ## Next phases
 
-1. Restart Uvicorn without `--reload` for the load test.
-2. Run the supplied checker from Terminal 2 with the virtual environment active.
-
-   ```powershell
-   .\.venv\Scripts\Activate.ps1
-   python .\tools\validate_endpoint.py --base-url http://127.0.0.1:8080
-   $LASTEXITCODE
-   ```
-
-   Look for zero failures and exit code `0`. The checker also exercises 127 golden cases, malformed requests and p95 latency under 300 ms with 100 requests and eight concurrent clients.
-3. Containerize the service, include `local_inference.py` in the image, bind Uvicorn to `0.0.0.0` inside Docker, publish port 8080 and repeat the checker.
-4. Implement the ROC AUC gate, deployment with automatic rollback, two Prometheus alerts and `NOTES.md`. Git, Terraform and CI/CD are additional practice after the local exercise.
+1. **Step 12 — Dockerization.** Create a Dockerfile and `.dockerignore`, include `local_inference.py` in the build context, mount the model read-only, bind Uvicorn to `0.0.0.0` inside Docker, publish port 8080 and configure automatic restart. Repeat Step 11 against the container.
+2. Implement the ROC AUC release gate, deployment with automatic rollback, two Prometheus alerts and `NOTES.md`.
+3. Practice Git, Terraform and CI/CD separately after the local interview exercise.
