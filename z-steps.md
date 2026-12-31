@@ -1,800 +1,649 @@
-Learning roadmap
-Phase	Topic	Status
-1	Local environment setup	🟡 Start here
-2	Understand ONNX model and model card	⏳
-3	Test model predictions locally	⏳
-4	Validate golden dataset	⏳
-5	FastAPI and Pydantic	⏳
-6	Dockerization	⏳
-7	Automated release gate	⏳
-8	Deployment and automatic rollback	⏳
-9	Prometheus monitoring and alerting	⏳
-10	Interview validation and documentation	⏳
-11	Git, Terraform, EC2 and CI/CD	⏳ Additional practice
-Phase 1 — Local environment setup
-Step 1 — Navigate to your project
-Open PowerShell in VS Code.
-cd C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
-Step 2 — Check Python and uv
-python --version
+# Local ONNX inference, golden validation and FastAPI serving
+
+Use this guide in PowerShell from the **mlops_project** folder. See [Model and validation concepts](z-understanding.md) for the reasoning behind each step and the [interview brief](README.md) for the requirements.
+
+**Finished golden validation?** Continue with [Step 7](#7-serve-predictions-with-fastapi) to build the API or [Step 8](#8-run-and-test-the-local-api) to test it. The Python blocks are reference implementations for you to type or adapt.
+
+| Step | Checkpoint |
+| --- | --- |
+| 1. Environment | Python 3.12 imports all dependencies |
+| 2. Inspect the kit | Identify the eight inputs and two outputs |
+| 3. Refactor inference | Import the functions without running predictions |
+| 4. Test inference | Check sample scores and exercise the checksum failure path |
+| 5. Implement golden validation | Compare every label and score with the expected values |
+| 6. Verify all versions | Each version passes its own 127 cases |
+| 7. FastAPI and Pydantic | Load the model once per worker and validate requests |
+| 8. Local API tests | Check health, identity, predictions, invalid input and version switching |
+
+## 1. Prepare the environment
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
 uv --version
 uv python list --only-installed
-Your interview README specifies Python 3.12. Your current default Python appears to be 3.15, so let's create an isolated Python 3.12 environment using uv.
-Step 3 — Create a virtual environment
+```
+
+Create the environment only if it does not already exist.
+
+```powershell
 uv venv --python 3.12 .venv
-Activate it:
+```
+
+Activate it in each new terminal. In VS Code, select the same interpreter under **Python: Select Interpreter**.
+
+```powershell
 .\.venv\Scripts\Activate.ps1
-Verify:
 python --version
-Expected:
-Python 3.12.x
-Step 4 — Install dependencies
-The interviewer has already provided service/requirements.txt.
-Get-Content .\service\requirements.txt
-Install the dependencies:
+python -c "import sys; print(sys.executable)"
+```
+
+Expect Python 3.12.x and a path ending in `.venv\Scripts\python.exe`. Install the supplied service dependencies and scikit-learn for the later release gate.
+
+```powershell
 uv pip install -r .\service\requirements.txt
-Additionally, install Scikit-learn for the release gate.
 uv pip install scikit-learn
-Understand why we need these packages
-Package	Purpose
-fastapi	Build REST APIs
-pydantic	Validate incoming request data
-uvicorn	Run the FastAPI application
-onnxruntime	Load and execute trained ONNX models
-numpy	Convert input features into numerical arrays
-prometheus-client	Expose monitoring metrics
-scikit-learn	Calculate ROC AUC for model promotion
-Step 5 — Verify dependencies
 uv pip list
-python -c "import fastapi, pydantic, uvicorn, onnxruntime, numpy, prometheus_client, sklearn; print('All dependencies imported successfully')"
-Expected:
-All dependencies imported successfully
-Phase 2 — Understand your ML model
-Before writing Python code, understand what the Data Science team has handed over to you.
-models/
-├── 1.0.0/
-│   ├── model.onnx
-│   ├── model_card.json
-│   └── golden.jsonl
-├── 1.1.0/
-└── 1.2.0/
-What is each file?
-File	Purpose	DevOps analogy
-model.onnx	Executable trained model	Compiled application artifact
-model_card.json	Model metadata and specifications	Application manifest
-golden.jsonl	Known inputs and expected predictions	Regression test cases
-eval.csv	Dataset for measuring model quality	Acceptance testing dataset
-release_policy.json	Model promotion conditions	Quality gate
-CHECKSUMS.sha256	Artifact integrity verification	Artifact checksums
-What is ONNX?
-ONNX — Open Neural Network Exchange is a standardized format for representing machine learning models.
+python -c "import fastapi, pydantic, uvicorn, onnxruntime, numpy, prometheus_client, sklearn; print('Imports OK')"
+```
 
-A Data Scientist can train a model using a supported framework and export it into ONNX format.
-Scikit-learn / PyTorch / TensorFlow
-                │
-           ONNX Export
-                │
-           model.onnx
-                │
-           ONNX Runtime
-                │
-            Prediction
-As an MLOps engineer, you can execute the exported model without needing the original training code.
-Read these files
+## 2. Inspect the kit
+
+Keep the supplied models, data, policy, checksums and endpoint checker unchanged. Work on your own Python files in the project root.
+
+```powershell
 Get-Content .\models\1.0.0\model_card.json
-Get-Content .\models\1.0.0\golden.jsonl -TotalCount 2
 Get-Content .\data\sample_request.json
+Get-Content .\models\1.0.0\golden.jsonl -TotalCount 1
 Get-Content .\release_policy.json
-Focus on understanding:
-- Model name and version.
-- SHA-256 checksum.
-- Input tensor name.
-- Input data type.
-- Feature order.
-- Minimum and maximum feature values.
-- Output labels.
-- Output probabilities.
-Do not modify any of these supplied files.
-Your first assignment
-Complete Phase 1 and inspect the files in Phase 2.
+```
 
-Share the output of:
-python --version
-uv pip list
+Find `artifact.sha256`, `input.feature_order` and both output names in the card. Compare the two sample accounts with the single `instance` and `expected` pair in a golden record.
 
-Phase 2 — Local model inference
-Objective: Load model version 1.0.0, pass sample input and generate predictions without FastAPI or Docker.
-Step 1 — Create a Python file
-Create local_inference.py in the project root.
-mlops_project/
-├── .venv/
-├── data/
-├── models/
-├── observability/
-├── service/
-├── tools/
-├── local_inference.py    # Create this
-├── README.md
-└── release_policy.json
-We will build this script incrementally.
-Step 2 — Import libraries
+## 3. Refactor local_inference.py
+
+Before refactoring, run `python local_inference.py --version 1.0.0` and keep the output for comparison. Replace the old top-level execution code with the following three blocks **in order**. Keep only one copy of each function.
+
+### A. Verify the model before loading it
+
+```python
+import argparse
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
-Library	Purpose
-json	Read model metadata and sample requests
-Path	Manage file and directory paths
-numpy	Prepare numerical input for the model
-onnxruntime	Execute the ONNX model
-Step 3 — Define model paths
+
 ROOT = Path(__file__).resolve().parent
-
-MODEL_VERSION = "1.0.0"
-
-MODEL_DIR = ROOT / "models" / MODEL_VERSION
-
-MODEL_PATH = MODEL_DIR / "model.onnx"
-MODEL_CARD_PATH = MODEL_DIR / "model_card.json"
-SAMPLE_REQUEST_PATH = ROOT / "data" / "sample_request.json"
-Using Path(__file__) allows your script to locate files independently of the working directory.
-Step 4 — Read the model card
-with open(MODEL_CARD_PATH) as file:
-    model_card = json.load(file)
-
-print("Model Name:", model_card["model_name"])
-print("Model Version:", model_card["model_version"])
-print("Input:", model_card["input"]["tensor_name"])
-print("Data Type:", model_card["input"]["dtype"])
-print("Shape:", model_card["input"]["shape"])
-Run:
-python local_inference.py
-Understand the metadata before proceeding.
-Step 5 — Load the ONNX model
-Append the following:
-session = ort.InferenceSession(
-    str(MODEL_PATH),
-    providers=["CPUExecutionProvider"]
-)
-
-print("Model loaded successfully")
-What is InferenceSession?
-Think of it as loading your trained model into memory and preparing it to accept prediction requests.
-model.onnx
-     │
-     ▼
-InferenceSession
-     │
-     ▼
-Model ready in memory
-     │
-     ▼
-Predict multiple requests
-Later, in FastAPI, we will create this session once during application startup and reuse it for every request.
-Step 6 — Inspect model inputs and outputs
-for input_info in session.get_inputs():
-    print("Input Name:", input_info.name)
-    print("Input Shape:", input_info.shape)
-    print("Input Type:", input_info.type)
-
-for output_info in session.get_outputs():
-    print("Output Name:", output_info.name)
-    print("Output Shape:", output_info.shape)
-    print("Output Type:", output_info.type)
-Your model expects:
-- One input tensor named features.
-- Eight features per record.
-- float32 numerical values.
-- Two outputs, label and probabilities.
-Step 7 — Read sample request
-with open(SAMPLE_REQUEST_PATH) as file:
-    request = json.load(file)
-
-instances = request["instances"]
-
-print("Number of records:", len(instances))
-print(instances)
-The supplied request contains two bank account records.
-Step 8 — Extract feature order
-This is a particularly important MLOps concept.
-feature_order = sorted(
-    model_card["input"]["feature_order"],
-    key=lambda feature: feature["index"]
-)
-
-feature_names = [
-    feature["name"]
-    for feature in feature_order
-]
-
-print("Feature Names:", feature_names)
-The model expects the following sequence.
-Index	Feature
-0	account_age_days
-1	txn_count_24h
-2	inbound_amount_24h
-3	outbound_amount_24h
-4	pct_outbound_within_1h
-5	unique_counterparties_7d
-6	night_txn_ratio
-7	kyc_tier
-Even if the incoming JSON fields arrive in a different order, the model must receive features in its trained order.
-
-Incorrect ordering can produce incorrect predictions without raising an error.
-Step 9 — Convert JSON into a NumPy array
-features = np.array(
-    [
-        [instance[name] for name in feature_names]
-        for instance in instances
-    ],
-    dtype=np.float32
-)
-
-print("Features:", features)
-print("Shape:", features.shape)
-print("Data Type:", features.dtype)
-Expected shape:
-Shape: (2, 8)
-Data Type: float32
-             8 Features
-       ┌───────────────────────┐
-Case 1 │ F1 F2 F3 F4 F5 F6 F7 F8 │
-Case 2 │ F1 F2 F3 F4 F5 F6 F7 F8 │
-       └───────────────────────┘
-Two records, each containing eight features.
-Step 10 — Generate predictions
-input_name = model_card["input"]["tensor_name"]
-
-labels, probabilities = session.run(
-    None,
-    {input_name: features}
-)
-
-print("Labels:", labels)
-print("Probabilities:", probabilities)
-Understanding session.run()
-session.run(None, {"features": features})
-- None requests all model outputs.
-- "features" is the model's input tensor name.
-- features contains the prepared NumPy array.
-Step 11 — Extract risk scores
-risk_scores = probabilities[:, 1]
-
-print("Risk Scores:", risk_scores.round(4))
-Expected results from your interview README:
-Labels: [0 1]
-Risk Scores: [0.0254 0.9204]
-How to interpret the results
-Account	Label	Risk score	Prediction
-Account 1	0	0.0254	Low risk
-Account 2	1	0.9204	High risk
-Why probabilities[:, 1]?
-The probabilities array contains two columns.
-          Low Risk       High Risk
-          Column 0       Column 1
-          ────────       ─────────
-Case 1    0.9746         0.0254
-Case 2    0.0796         0.9204
-- : selects all rows.
-- 1 selects the second column.
-The interview requires the high-risk probability as the risk score.
-Your assignment
-Implement the above steps yourself and run:
-python local_inference.py
-Once successful, change:
-MODEL_VERSION = "1.1.0"
-Then:
-MODEL_VERSION = "1.2.0"
-Observe whether the predictions and probabilities change across versions.
-
-Do not modify the supplied model files.
-Progress tracker
-Phase	Status
-Environment setup	✅ Completed
-Local ONNX inference	🟡 In progress
-SHA-256 model integrity verification	⏳ Next
-Golden dataset validation	⏳
-FastAPI and Pydantic	⏳
-Dockerization	⏳
-Release gate	⏳
-Deployment and rollback	⏳
-Prometheus	⏳
-Once you share your inference output, we will implement SHA-256 model integrity verification, which is a mandatory startup requirement in the interview.
+VERSIONS = ("1.0.0", "1.1.0", "1.2.0")
 
 
-Avoid hardcoding the model version
-Currently, you have:
-MODEL_VERSION = "1.2.0"
-Let's make it configurable through command-line arguments.
-
-Add this import:
-import argparse
-Replace your hardcoded version with:
-parser = argparse.ArgumentParser()
-
-parser.add_argument(
-    "--version",
-    type=str,
-    default="1.0.0",
-    choices=["1.0.0", "1.1.0", "1.2.0"]
-)
-
-args = parser.parse_args()
-
-MODEL_VERSION = args.version
-Now you can execute:
-python local_inference.py --version 1.0.0
-python local_inference.py --version 1.1.0
-python local_inference.py --version 1.2.0
-This approach will also help when you implement gate.py and deploy.py.
-2. Next step — SHA-256 model integrity verification
-This is a mandatory interview requirement.
-
-The README specifies that the service must verify the model fingerprint during startup and refuse to start if the fingerprint doesn't match.
-Why do we need this?
-Imagine the Data Science team delivers a model, but during deployment:
-- The model becomes corrupted.
-- An incorrect model version is downloaded.
-- Someone accidentally replaces the model file.
-- The artifact changes during transfer.
-You want to detect this before serving predictions.
-
-This is similar to verifying an artifact checksum in a DevOps pipeline.
-How it works
-       model_card.json             model.onnx
-              │                        │
-              ▼                        ▼
-       Expected SHA-256         Calculate SHA-256
-              │                        │
-              └──────────┬─────────────┘
-                         │
-                      Compare
-                         │
-                 ┌───────┴───────┐
-                MATCH         MISMATCH
-                  │               │
-             Load Model      Stop Execution
-Step 1 — Import hashlib
-Add the following import to local_inference.py:
-import hashlib
-hashlib is part of Python's standard library. No additional installation is required.
-Step 2 — Create a checksum function
-Add this function after your imports.
 def calculate_sha256(file_path: Path) -> str:
-    sha256 = hashlib.sha256()
-
-    with open(file_path, "rb") as file:
-        for chunk in iter(lambda: file.read(8192), b""):
-            sha256.update(chunk)
-
-    return sha256.hexdigest()
-Understand each operation
-Code	Purpose
-hashlib.sha256()	Initialize SHA-256 computation
-"""rb"""	Read the model as binary data
-file.read(8192)	Read 8 KB at a time
-"b"""""	Detect the end of the file
-sha256.update(chunk)	Process each chunk
-hexdigest()	Return the checksum as a hexadecimal string
-Reading in chunks also works efficiently for large ML model artifacts.
-Step 3 — Compare the checksums
-Insert this block after reading model_card.json and before creating InferenceSession.
-expected_sha256 = model_card["artifact"]["sha256"]
-
-actual_sha256 = calculate_sha256(MODEL_PATH)
-
-print("Expected SHA256:", expected_sha256)
-print("Actual SHA256:", actual_sha256)
-
-if expected_sha256 != actual_sha256:
-    raise ValueError(
-        f"Model integrity verification failed for {MODEL_VERSION}"
-    )
-
-print("Model integrity verification successful")
-Your execution flow should now be:
-Read model card
-       ↓
-Calculate SHA-256
-       ↓
-Verify SHA-256
-       ↓
-Load ONNX model
-       ↓
-Prepare input features
-       ↓
-Generate predictions
-       ↓
-Extract risk scores
-Step 4 — Verify independently using PowerShell
-You can also calculate the checksum directly.
-Get-FileHash .\models\1.0.0\model.onnx -Algorithm SHA256
-Compare this with:
-(Get-Content .\models\1.0.0\model_card.json -Raw | ConvertFrom-Json).artifact.sha256
-For version 1.0.0, the expected checksum is:
-0960c52f8105da3477b915008a1769f44c5f07079ae24e2c015a62fe8437b922
-PowerShell may display uppercase hexadecimal characters. The checksum is equivalent.
-Step 5 — Test the failure scenario
-Temporarily change the expected checksum variable in your Python script:
-expected_sha256 = "invalid_checksum_for_testing"
-Run:
-python local_inference.py
-Expected behaviour:
-ValueError: Model integrity verification failed for 1.0.0
-The model should never reach InferenceSession.
-
-Restore the original checksum assignment after testing.
-
-Do not modify the supplied model.onnx or model_card.json files.
-3. What comes after checksum verification?
-Our next topic will be Golden Dataset Validation.
-
-You already have:
-models/1.0.0/golden.jsonl
-Each model version contains 127 known test cases with expected predictions.
-
-We will validate:
-- Every predicted label matches the expected label.
-- Every risk score matches within an absolute tolerance of 0.0001.
-- All 127 records pass.
-There are three different types of validation in this interview.
-Validation	Question answered
-SHA-256 verification	Is this the expected model artifact?
-Golden dataset validation	Is the model producing the expected predictions?
-ROC AUC release gate	Is the model good enough to deploy?
-Understanding these three distinctions is important for your MLOps interview.
-Progress tracker
-Phase	Status
-Environment setup	✅ Completed
-Local inference implementation	✅ Code reviewed
-Dynamic model version selection	🟡 Current
-SHA-256 verification	🟡 Current
-Golden dataset validation	⏳ Next
-Refactor into reusable Python functions	⏳
-FastAPI and Pydantic	⏳
-Dockerization	⏳
-Release gate	⏳
-Deployment and rollback	⏳
-Prometheus monitoring	⏳
-Terraform and CI/CD	⏳ Additional practice
-Your current assignment: Implement the two code corrections and SHA-256 verification, then test all three model versions, including the checksum failure scenario.
-Work locallyLocal
+    digest = hashlib.sha256()
+    with file_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(8192), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-Ask for approval
-GPT-6.3 Astra LightGPT-6.3 Astra Light    IDE context
-
-Next step — Golden Dataset Validation
-This is where we begin testing the correctness of model inference.
-What is a golden dataset?
-A golden dataset contains predefined inputs and their known expected outputs.
-
-Think of it as regression testing for ML model inference.
-
-In traditional DevOps:
-Application → Unit Tests → Pass/Fail
-In MLOps:
-Model + Input → Prediction → Compare Expected Output → Pass/Fail
-Each supplied model version has its own golden dataset.
-models/
-├── 1.0.0/
-│   └── golden.jsonl
-├── 1.1.0/
-│   └── golden.jsonl
-└── 1.2.0/
-    └── golden.jsonl
-Each contains 127 test cases.
-Step 1 — Understand the JSONL format
-Execute:
-Get-Content .\models\1.0.0\golden.jsonl -TotalCount 1
-Your first record looks like this when formatted:
-{
-  "instance": {
-    "account_age_days": 320,
-    "txn_count_24h": 7,
-    "inbound_amount_24h": 20360.88,
-    "outbound_amount_24h": 7967.25,
-    "pct_outbound_within_1h": 0.052,
-    "unique_counterparties_7d": 5,
-    "night_txn_ratio": 0.098,
-    "kyc_tier": 1
-  },
-  "expected": {
-    "label": 0,
-    "risk_score": 0.038483
-  }
-}
-JSON vs JSONL
-JSON	JSONL
-One JSON document	Each line is an independent JSON document
-json.load(file)	json.loads(line)
-Common for API requests	Common for datasets and test records
-Step 2 — Create a new file
-Create:
-mlops_project/
-├── local_inference.py
-├── golden_validation.py     # New
-Before implementing this file, we should make your existing inference code reusable.
-3. Refactor your existing inference code
-Currently, everything executes at the top level of local_inference.py.
-
-If you import it into another Python file, it will immediately parse arguments, load the model and execute predictions.
-
-Let's separate these responsibilities into functions.
-Target structure
-local_inference.py
-│
-├── calculate_sha256()
-├── load_model()
-├── predict()
-└── main()
-You already have calculate_sha256(). Retain that function.
-Step 3 — Create load_model()
-Move your existing model loading and verification logic into this function.
 def load_model(model_dir: Path):
-    model_path = model_dir / "model.onnx"
-    model_card_path = model_dir / "model_card.json"
+    card = json.loads((model_dir / "model_card.json").read_text(encoding="utf-8"))
+    path = model_dir / "model.onnx"
+    if card["model_version"] != model_dir.name:
+        raise ValueError(f"Unexpected model version in {model_dir}")
+    if calculate_sha256(path) != card["artifact"]["sha256"]:
+        raise ValueError(f"SHA-256 mismatch for {path}")
 
-    with open(model_card_path) as file:
-        model_card = json.load(file)
+    session = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    return session, card
+```
 
-    expected_sha256 = model_card["artifact"]["sha256"]
-    actual_sha256 = calculate_sha256(model_path)
+The version check assumes the supplied directory layout. If you later mount a model at a fixed path such as `/models/current`, pass the expected version separately.
 
-    if expected_sha256 != actual_sha256:
-        raise ValueError("Model integrity verification failed")
+### B. Turn account records into predictions
 
-    session = ort.InferenceSession(
-        str(model_path),
-        providers=["CPUExecutionProvider"]
-    )
-
-    return session, model_card
-This function handles:
-- Reading model metadata.
-- Verifying integrity.
-- Loading the ONNX model.
-- Returning the session and model card.
-Step 4 — Create predict()
-Move your existing feature preparation and inference logic into another function.
+```python
 def predict(session, model_card, instances):
-
-    feature_order = sorted(
-        model_card["input"]["feature_order"],
-        key=lambda feature: feature["index"]
-    )
-
-    feature_names = [
-        feature["name"]
-        for feature in feature_order
-    ]
-
+    spec = model_card["input"]
+    ordered = sorted(spec["feature_order"], key=lambda field: field["index"])
+    names = [field["name"] for field in ordered]
     features = np.array(
-        [
-            [instance[name] for name in feature_names]
-            for instance in instances
-        ],
-        dtype=np.float32
+        [[row[name] for name in names] for row in instances],
+        dtype=np.float32,
     )
-
-    input_name = model_card["input"]["tensor_name"]
-
     labels, probabilities = session.run(
-        ["label", "probabilities"],
-        {input_name: features}
+        ["label", "probabilities"], {spec["tensor_name"]: features}
     )
+    return labels, probabilities[:, 1]
+```
 
-    risk_scores = probabilities[:, 1]
+For the sample request, inspect `features.shape` and `features.dtype` in the debugger. Expect `(2, 8)` and `float32`. This helper assumes valid kit inputs. The later API will validate untrusted requests.
 
-    return labels, risk_scores
-Notice that this function accepts multiple instances. This will be useful for batch predictions through FastAPI.
-Step 5 — Create main()
-Move your argument parsing and sample prediction logic into main().
+### C. Keep command-line behavior inside main
 
-Keep ROOT as a module-level constant.
+```python
 def main():
     parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--version",
-        default="1.0.0",
-        choices=["1.0.0", "1.1.0", "1.2.0"]
-    )
-
+    parser.add_argument("--version", choices=VERSIONS, default="1.0.0")
     args = parser.parse_args()
 
-    model_dir = ROOT / "models" / args.version
-    sample_request_path = ROOT / "data" / "sample_request.json"
+    session, card = load_model(ROOT / "models" / args.version)
+    sample = ROOT / "data" / "sample_request.json"
+    request = json.loads(sample.read_text(encoding="utf-8"))
+    labels, scores = predict(session, card, request["instances"])
 
-    session, model_card = load_model(model_dir)
-
-    with open(sample_request_path) as file:
-        request = json.load(file)
-
-    labels, risk_scores = predict(
-        session,
-        model_card,
-        request["instances"]
-    )
-
-    print("Model Version:", model_card["model_version"])
+    print("Model version:", card["model_version"])
     print("Labels:", labels)
-    print("Risk Scores:", risk_scores.round(4))
+    print("Risk scores:", scores.round(4))
 
 
 if __name__ == "__main__":
     main()
-Remove the previous top-level execution blocks after moving their logic into these functions.
-Why if __name__ == "__main__"?
-It allows you to reuse functions without automatically executing the entire script.
-from local_inference import load_model, predict
-This is especially important because we will reuse these functions in multiple places.
-             local_inference.py
-             ├── load_model()
-             └── predict()
-                     │
-         ┌───────────┼───────────┐
-         ▼           ▼           ▼
-      Golden       FastAPI     Release
-     Validation     Service      Gate
-4. Implement golden_validation.py
-Once your refactored inference script works, proceed with the new file.
-Step 6 — Import reusable functions
+```
+
+## 4. Test local inference
+
+```powershell
+python -c "import local_inference; print('Import OK')"
+python local_inference.py --version 1.0.0
+python local_inference.py --version 1.1.0
+python local_inference.py --version 1.2.0
+```
+
+The import should print only `Import OK`. The [README](README.md) gives these expected sample results for **1.0.0**. Other versions can produce different scores.
+
+```text
+Model version: 1.0.0
+Labels: [0 1]
+Risk scores: [0.0254 0.9204]
+```
+
+Check the baseline hash independently. PowerShell compares these hex strings case-insensitively.
+
+```powershell
+$card = Get-Content .\models\1.0.0\model_card.json -Raw | ConvertFrom-Json
+(Get-FileHash .\models\1.0.0\model.onnx -Algorithm SHA256).Hash -eq $card.artifact.sha256
+```
+
+Expect `True`. To test a mismatch without editing any files, temporarily substitute a bad hash in a separate Python process.
+
+```powershell
+@'
+from unittest.mock import patch
+import local_inference as m
+
+with patch.object(m, "calculate_sha256", return_value="invalid"):
+    with patch.object(m.ort, "InferenceSession") as create_session:
+        try:
+            m.load_model(m.ROOT / "models" / "1.0.0")
+        except ValueError as error:
+            if "SHA-256 mismatch" not in str(error):
+                raise
+            create_session.assert_not_called()
+            print("PASS - rejected before loading")
+        else:
+            raise AssertionError("Accepted an invalid checksum")
+'@ | python -
+```
+
+## 5. Implement golden_validation.py
+
+Create `golden_validation.py` beside `local_inference.py`. This optional local test uses the same prediction function as the sample run. The interview also requires the supplied endpoint checker once the API is running.
+
+```python
 import argparse
 import json
 
 import numpy as np
 
-from local_inference import ROOT, load_model, predict
-Step 7 — Read the golden dataset
-def read_golden_data(file_path):
-    with open(file_path) as file:
-        records = [
-            json.loads(line)
-            for line in file
-            if line.strip()
-        ]
+from local_inference import ROOT, VERSIONS, load_model, predict
 
-    return records
-Step 8 — Validate predictions
-def validate_golden(session, model_card, records):
 
+def read_golden_data(path):
+    with path.open(encoding="utf-8") as stream:
+        records = [json.loads(line) for line in stream if line.strip()]
     if len(records) != 127:
-        raise ValueError("Expected 127 golden test cases")
+        raise ValueError(f"Expected 127 golden cases, found {len(records)}")
+    return records
 
+
+def validate_golden(session, card, records):
     instances = [record["instance"] for record in records]
+    expected = [record["expected"] for record in records]
+    expected_labels = np.array([item["label"] for item in expected])
+    expected_scores = np.array([item["risk_score"] for item in expected])
 
-    expected_labels = np.array([
-        record["expected"]["label"]
-        for record in records
-    ])
+    labels, scores = predict(session, card, instances)
+    if labels.shape != expected_labels.shape or scores.shape != expected_scores.shape:
+        raise ValueError("Expected one label and one risk score per case")
 
-    expected_scores = np.array([
-        record["expected"]["risk_score"]
-        for record in records
-    ])
+    label_ok = labels == expected_labels
+    score_ok = np.isclose(scores, expected_scores, atol=0.0001, rtol=0)
+    failed = np.flatnonzero(~(label_ok & score_ok))
 
-    actual_labels, actual_scores = predict(
-        session,
-        model_card,
-        instances
-    )
+    for i in failed:
+        print(f"Case {i + 1}: expected {expected[i]}, "
+              f"got label={labels[i]}, risk_score={scores[i]:.8f}")
 
-    label_matches = actual_labels == expected_labels
+    print(f"Total: {len(records)}  Passed: {len(records) - len(failed)}  "
+          f"Failed: {len(failed)}")
+    return len(failed) == 0
 
-    score_matches = np.isclose(
-        actual_scores,
-        expected_scores,
-        atol=0.0001,
-        rtol=0
-    )
 
-    passed = label_matches & score_matches
-
-    print("Total cases:", len(records))
-    print("Passed:", np.sum(passed))
-    print("Failed:", np.sum(~passed))
-
-    for index in np.where(~passed)[0]:
-        print(
-            f"Case {index + 1}: "
-            f"Expected label={expected_labels[index]}, "
-            f"Actual label={actual_labels[index]}, "
-            f"Expected score={expected_scores[index]}, "
-            f"Actual score={actual_scores[index]}"
-        )
-
-    return bool(np.all(passed))
-Why use np.isclose()?
-Floating-point predictions can have small numerical differences.
-
-The interview allows an absolute tolerance of 0.0001.
-Expected	Actual	Difference	Result
-0.038483	0.038484	0.000001	PASS
-0.038483	0.038500	0.000017	PASS
-0.038483	0.039000	0.000517	FAIL
-Compare the original scores before rounding.
-
-The direct ONNX test can process all 127 cases together. Later, the FastAPI endpoint must enforce the interview's maximum of 64 instances per request.
-Step 9 — Main execution
 def main():
     parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--version",
-        default="1.0.0",
-        choices=["1.0.0", "1.1.0", "1.2.0"]
-    )
-
+    parser.add_argument("--version", choices=VERSIONS, default="1.0.0")
     args = parser.parse_args()
-
     model_dir = ROOT / "models" / args.version
-
-    session, model_card = load_model(model_dir)
-
-    records = read_golden_data(
-        model_dir / "golden.jsonl"
-    )
-
-    print("Model Version:", args.version)
-
-    success = validate_golden(
-        session,
-        model_card,
-        records
-    )
-
-    if success:
-        print("Golden validation PASSED")
-        return 0
-
-    print("Golden validation FAILED")
-    return 1
+    print("Model version:", args.version)
+    session, card = load_model(model_dir)
+    records = read_golden_data(model_dir / "golden.jsonl")
+    passed = validate_golden(session, card, records)
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-Step 10 — Execute and verify
-python golden_validation.py --version 1.0.0
-python golden_validation.py --version 1.1.0
-python golden_validation.py --version 1.2.0
-Expected successful output:
-Model Version: 1.0.0
-Total cases: 127
-Passed: 127
-Failed: 0
-Golden validation PASSED
-Check the exit code:
-$LASTEXITCODE
-Expected:
-0
-Exit codes will become useful when we implement automated deployment through CI/CD.
-5. Important interview concept
-Even if all three models pass golden validation, all three may not qualify for production deployment.
-Validation	Purpose
-SHA-256	Artifact integrity
-Golden dataset	Inference correctness
-ROC AUC	Model quality
-API validation	Service correctness
-Load testing	Performance
-Prometheus	Runtime monitoring
-A model can produce exactly the predictions its developers intended and still have poor predictive quality.
+```
 
-That is why the interview separately requires a release gate.
+## 6. Verify all versions
 
-The standalone golden validation script is an additional learning exercise. The supplied tools/validate_endpoint.py will later perform golden validation through your running API.
-Progress tracker
-Phase	Status
-Environment setup	✅
-Local inference implementation	✅
-Dynamic model selection	✅
-SHA-256 verification implementation	✅
-Reusable inference functions	🟡 Current
-Golden dataset validation	🟡 Current
-FastAPI and Pydantic	⏳ Next
-Dockerization	⏳
-Release gate	⏳
-Deployment and rollback	⏳
-Prometheus monitoring	⏳
-My recommendation: Complete the refactoring of local_inference.py first and verify that it still produces the same predictions. Then implement golden_validation.py. After that, we will move into FastAPI development using these reusable functions.
+```powershell
+foreach ($version in '1.0.0', '1.1.0', '1.2.0') {
+    python golden_validation.py --version $version
+    if ($LASTEXITCODE -ne 0) { throw "Validation failed for $version" }
+}
+```
+
+Expected output for a successful baseline run
+
+```text
+Model version: 1.0.0
+Total: 127  Passed: 127  Failed: 0
+```
+
+- [ ] Importing the module triggers no inference.
+- [ ] The baseline sample matches the README.
+- [ ] A bad checksum stops session creation.
+- [ ] Each version passes 127 cases and exits with code `0`.
+
+If cases fail, inspect the first reported case, the version directory, feature order and score column. Keep full precision until comparison. See [How golden validation works](z-understanding.md#how-golden-validation-works).
+
+## 7. Serve predictions with FastAPI
+
+**Goal:** Run version `1.0.0` on port `8080`, score the two sample accounts over HTTP and reject invalid requests before inference. You can complete this stage locally without Docker or AWS.
+
+### How a request reaches the model
+
+```text
+PowerShell or Swagger UI
+    -> Uvicorn on 127.0.0.1:8080
+    -> FastAPI selects POST /v1/predict
+    -> Pydantic validates the body  -> invalid input returns HTTP 422
+    -> predict() orders features and builds a float32 matrix
+    -> the existing ONNX session scores the batch
+    -> FastAPI validates the response and returns JSON
+```
+
+| Method | Path | What to verify |
+| --- | --- | --- |
+| GET | `/healthz` | The verified model session is available |
+| GET | `/v1/model` | Name, deployed version and verified SHA-256 |
+| POST | `/v1/predict` | One prediction per account, in request order |
+| GET | `/metrics` | Prometheus text output, added in the next phase |
+
+FastAPI also generates `/docs` for interactive testing. The interview requires all four routes above. This stage implements the first three.
+
+### Prepare the files
+
+Run these commands from the project root with your virtual environment active.
+
+```powershell
+python -c "from local_inference import ROOT, load_model, predict; print(ROOT)"
+python -c "import fastapi, pydantic, uvicorn; print(fastapi.__version__, pydantic.__version__, uvicorn.__version__)"
+```
+
+The first command should print your project directory without running sample inference. Your current [local_inference.py](local_inference.py) already exposes the required functions.
+
+| File | Role in this phase |
+| --- | --- |
+| [service/app.py](service/app.py) | Replace the starter skeleton with blocks A through E below, in order |
+| [service/requirements.txt](service/requirements.txt) | Supplies the application packages installed in Step 1 |
+| [local_inference.py](local_inference.py) | Owns SHA-256 verification, model loading, feature ordering and prediction |
+| [data/sample_request.json](data/sample_request.json) | Provides the same two accounts used during local inference |
+| [tools/validate_endpoint.py](tools/validate_endpoint.py) | Tests the running HTTP service after instrumentation |
+
+**Keep one FastAPI application and one handler per route.** Remove the starter's placeholder routes when you implement these blocks. The PowerShell commands belong in the terminal.
+
+### A. Imports and model selection
+
+```python
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from local_inference import ROOT, load_model, predict
+
+MODEL_DIR = Path(os.environ.get("MODEL_DIR", ROOT / "models" / "1.0.0"))
+```
+
+`MODEL_DIR` selects a directory containing both `model.onnx` and `model_card.json`. The fallback points at the baseline. A relative environment value resolves from the directory where Uvicorn starts. The commands below use an absolute path to avoid ambiguity.
+
+The application reads the variable when Python imports the module. Restart the server after changing the variable. Later you can use the same setting to select a read-only Docker volume.
+
+### B. Define the request and response schemas
+
+```python
+class Instance(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    account_age_days: int = Field(ge=0, le=20_000)
+    txn_count_24h: int = Field(ge=0, le=10_000)
+    inbound_amount_24h: float = Field(ge=0, le=1_000_000_000)
+    outbound_amount_24h: float = Field(ge=0, le=1_000_000_000)
+    pct_outbound_within_1h: float = Field(ge=0, le=1)
+    unique_counterparties_7d: int = Field(ge=0, le=10_000)
+    night_txn_ratio: float = Field(ge=0, le=1)
+    kyc_tier: int = Field(ge=0, le=2)
+
+
+class PredictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    instances: list[Instance] = Field(min_length=1, max_length=64)
+
+
+class Prediction(BaseModel):
+    label: int = Field(ge=0, le=1)
+    risk_score: float = Field(ge=0, le=1, allow_inf_nan=False)
+
+
+class PredictResponse(BaseModel):
+    model_name: str
+    model_version: str
+    predictions: list[Prediction]
+```
+
+`Instance` describes one account. `PredictRequest` describes the outer JSON object. FastAPI validates both levels before invoking the prediction handler. Compare the eight fields with the [model card](models/1.0.0/model_card.json).
+
+| Constraint | Example | Effect |
+| --- | --- | --- |
+| Required field | Missing `kyc_tier` | Reject the record because no default exists |
+| `extra="forbid"` | Unexpected `customer_id` | Reject unknown keys at either level |
+| `strict=True` | `"txn_count_24h": "10"` | Reject a numeric string |
+| `allow_inf_nan=False` | A nonfinite risk feature | Reject NaN or infinity |
+| `ge` and `le` | `kyc_tier` between 0 and 2 | Include both endpoints |
+| `gt` and `lt` | A hypothetical `gt=0` | Exclude the boundary |
+| `min_length` and `max_length` | 1 through 64 accounts | Reject empty and oversized batches |
+
+The HTTP limit applies to each request. The direct ONNX test in Step 5 can still score 127 cases together. If one account is invalid, the entire request fails validation.
+
+### C. Load and verify the model at startup
+
+```python
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    session, card = load_model(MODEL_DIR)
+    app.state.session = session
+    app.state.model_card = card
+    print("Loaded", card["model_name"], card["model_version"])
+    try:
+        yield
+    finally:
+        del app.state.session
+        del app.state.model_card
+
+
+app = FastAPI(
+    title="Transaction Risk Scorer",
+    description="Score synthetic bank account transactions",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+```
+
+1. **Startup.** Before `yield`, `load_model()` verifies SHA-256 and creates the ONNX session. Allow an integrity exception to stop startup. The application must never serve an unverified artifact.
+2. **Serving.** Each worker keeps one session in `app.state` and reuses it across requests. A reload creates a fresh worker and runs startup again.
+3. **Shutdown.** After `yield`, the `finally` block removes the shared references when the application stops.
+
+The `version` on `FastAPI(...)` describes the HTTP application in Swagger. The model version returned to clients comes from the loaded card. Changing the model can leave the API version unchanged.
+
+### D. Handle invalid input and expose service status
+
+```python
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    return JSONResponse(
+        status_code=422,
+        content={
+            "detail": [
+                {"location": list(error["loc"]), "message": error["msg"]}
+                for error in exc.errors()
+            ]
+        },
+    )
+
+
+@app.get("/healthz")
+def healthz(request: Request):
+    if getattr(request.app.state, "session", None) is None:
+        return JSONResponse(status_code=503, content={"status": "unhealthy"})
+    return {"status": "healthy"}
+
+
+@app.get("/v1/model")
+def model_info(request: Request):
+    card = request.app.state.model_card
+    return {
+        "model_name": card["model_name"],
+        "model_version": card["model_version"],
+        "sha256": card["artifact"]["sha256"],
+    }
+```
+
+FastAPI already handles ordinary validation errors. The custom handler returns only the failing location and message. This avoids echoing raw input that could contain nonfinite numbers and cause JSON serialization to fail.
+
+A successful health check means the session is available. If startup fails, Uvicorn may refuse connections entirely. The `503` response covers a running application with a missing session. Deployment checks can query `/v1/model` to identify the live version before a switch and verify it after rollback.
+
+### E. Implement batch prediction
+
+```python
+@app.post("/v1/predict", response_model=PredictResponse)
+def predict_endpoint(body: PredictRequest, request: Request):
+    state = request.app.state
+    instances = [item.model_dump() for item in body.instances]
+    labels, scores = predict(state.session, state.model_card, instances)
+
+    predictions = [
+        Prediction(label=int(label), risk_score=float(score))
+        for label, score in zip(labels, scores, strict=True)
+    ]
+    return PredictResponse(
+        model_name=state.model_card["model_name"],
+        model_version=state.model_card["model_version"],
+        predictions=predictions,
+    )
+```
+
+- `model_dump()` converts each validated Pydantic object into the dictionary expected by `predict()`.
+- The helper builds one matrix in model-card order. A two-account request yields a `(2, 8)` matrix.
+- `zip(..., strict=True)` pairs labels and scores in order and raises an error if their lengths differ.
+- `int()` and `float()` convert NumPy values into native Python numbers. Keep the score unrounded for golden comparisons.
+- `response_model` documents the response in Swagger and checks its structure.
+
+## 8. Run and test the local API
+
+### Terminal 1 — Start Uvicorn
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+.\.venv\Scripts\Activate.ps1
+$env:MODEL_DIR = (Resolve-Path .\models\1.0.0).Path
+python -m uvicorn service.app:app --host 127.0.0.1 --port 8080 --reload
+```
+
+| Argument | Meaning |
+| --- | --- |
+| `python -m uvicorn` | Run Uvicorn with the active interpreter |
+| `service.app:app` | Import the `app` object from `service/app.py` |
+| `--host 127.0.0.1` | Listen on the local machine |
+| `--port 8080` | Use the interview port |
+| `--reload` | Restart on Python edits during development |
+
+Wait for `Loaded txn-risk-scorer 1.0.0` and `Application startup complete`. Keep this terminal open. For repeatable performance tests, restart without `--reload`.
+
+### Terminal 2 — Check health and model identity
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+$base = 'http://127.0.0.1:8080'
+Invoke-RestMethod "$base/healthz"
+$model = Invoke-RestMethod "$base/v1/model"
+$model | ConvertTo-Json
+$model.sha256 -eq (Get-FileHash .\models\1.0.0\model.onnx -Algorithm SHA256).Hash
+```
+
+Expect `healthy`, the following baseline identity and a final `True`.
+
+```json
+{
+  "model_name": "txn-risk-scorer",
+  "model_version": "1.0.0",
+  "sha256": "0960c52f8105da3477b915008a1769f44c5f07079ae24e2c015a62fe8437b922"
+}
+```
+
+### Score the supplied sample
+
+```powershell
+$body = Get-Content .\data\sample_request.json -Raw
+$result = Invoke-RestMethod -Uri "$base/v1/predict" -Method Post -ContentType 'application/json' -Body $body
+$result | ConvertTo-Json -Depth 10
+```
+
+Expected baseline output, rounded here for readability:
+
+```json
+{
+  "model_name": "txn-risk-scorer",
+  "model_version": "1.0.0",
+  "predictions": [
+    {"label": 0, "risk_score": 0.0254},
+    {"label": 1, "risk_score": 0.9204}
+  ]
+}
+```
+
+Compare the labels and scores with Step 4. In [Swagger UI](http://127.0.0.1:8080/docs), expand **POST /v1/predict**, choose **Try it out**, paste the contents of [sample_request.json](data/sample_request.json) and choose **Execute**. The response should match PowerShell.
+
+### Exercise validation boundaries
+
+Use these checks in Terminal 2. They change copies in memory and leave the supplied request untouched.
+
+```powershell
+function Test-RiskRequestStatus([string]$Json, [int]$Expected) {
+    try {
+        $reply = Invoke-WebRequest -UseBasicParsing -Uri "$base/v1/predict" -Method Post -ContentType 'application/json' -Body $Json
+        $actual = [int]$reply.StatusCode
+    } catch {
+        if ($null -eq $_.Exception.Response) { throw }
+        $actual = [int]$_.Exception.Response.StatusCode
+    }
+    if ($actual -ne $Expected) { throw "Expected HTTP $Expected, got $actual" }
+    "PASS HTTP $actual"
+}
+
+Test-RiskRequestStatus '{"instances":[]}' 422
+Test-RiskRequestStatus '{"instances":{}}' 422
+Test-RiskRequestStatus '{"instances":' 422
+
+$one = ($body | ConvertFrom-Json).instances[0]
+foreach ($count in 1, 10, 64, 65) {
+    $batch = @{ instances = @($one) * $count } | ConvertTo-Json -Depth 10
+    $expected = if ($count -le 64) { 200 } else { 422 }
+    Test-RiskRequestStatus $batch $expected
+}
+
+$bad = $body | ConvertFrom-Json
+$bad.instances[0].kyc_tier = 3
+Test-RiskRequestStatus ($bad | ConvertTo-Json -Depth 10) 422
+
+$bad = $body | ConvertFrom-Json
+$bad.instances[0].account_age_days = '100'
+Test-RiskRequestStatus ($bad | ConvertTo-Json -Depth 10) 422
+
+$bad = $body | ConvertFrom-Json
+$bad.instances[0].PSObject.Properties.Remove('night_txn_ratio')
+Test-RiskRequestStatus ($bad | ConvertTo-Json -Depth 10) 422
+
+$bad = $body | ConvertFrom-Json
+$bad.instances[0] | Add-Member -NotePropertyName customer_id -NotePropertyValue 123
+Test-RiskRequestStatus ($bad | ConvertTo-Json -Depth 10) 422
+```
+
+For these handlers, expect HTTP 200 for valid batches and 422 for invalid inputs. The interview accepts 4xx responses for bad requests. A 5xx indicates a server error worth investigating in Terminal 1.
+
+### Switch versions and restore the baseline
+
+In Terminal 1, press **Ctrl+C**. Change the environment variable in that same terminal and restart.
+
+```powershell
+$env:MODEL_DIR = (Resolve-Path .\models\1.1.0).Path
+python -m uvicorn service.app:app --host 127.0.0.1 --port 8080 --reload
+```
+
+In Terminal 2, confirm the new identity and submit the original request again.
+
+```powershell
+Invoke-RestMethod "$base/v1/model"
+Invoke-RestMethod -Uri "$base/v1/predict" -Method Post -ContentType 'application/json' -Body $body | ConvertTo-Json -Depth 10
+```
+
+Expect `1.1.0` in both responses. Scores may differ. This demonstrates model selection only. The release gate will decide promotion later.
+
+Stop Uvicorn again in Terminal 1, then restore the interview baseline.
+
+```powershell
+$env:MODEL_DIR = (Resolve-Path .\models\1.0.0).Path
+python -m uvicorn service.app:app --host 127.0.0.1 --port 8080
+```
+
+### Troubleshooting
+
+| Symptom | First check |
+| --- | --- |
+| `No module named local_inference` | Start from `mlops_project` with `service.app:app` |
+| Missing package | Confirm `python` points to `.venv` and revisit Step 1 |
+| Model file missing | Check `$env:MODEL_DIR` in Terminal 1 and list its contents |
+| Integrity check fails | Compare the file hash with the selected card and stop until the mismatch is resolved |
+| Address already in use | Stop your previous Uvicorn process before restarting |
+| Wrong version | Restart from the terminal where you set `MODEL_DIR` |
+| Unexpected 422 | Inspect the error location and compare the submitted JSON with the sample |
+| Wrong scores | Verify feature order, `float32`, score column and selected version |
+
+### Completion checklist
+
+- [ ] Startup verifies SHA-256 before serving requests.
+- [ ] Health and model identity match the selected artifact.
+- [ ] Swagger and PowerShell return the expected two baseline predictions.
+- [ ] Valid batches of 1 and 64 succeed. Empty and 65-record batches fail.
+- [ ] Missing, extra, incorrectly typed and out-of-range fields return 4xx.
+- [ ] Switching versions requires no Python edits. Version `1.0.0` is running again.
+
+## Next phases
+
+1. Add `/metrics` with request counts, request duration and prediction counts by label. Optionally echo `X-Request-ID`.
+2. Run the supplied checker from a second terminal with the virtual environment active. Before metrics exist, the metrics check will fail.
+
+   ```powershell
+   python .\tools\validate_endpoint.py --base-url http://127.0.0.1:8080
+   $LASTEXITCODE
+   ```
+
+   Look for zero failures and exit code `0`. The checker also exercises 127 golden cases, malformed requests and p95 latency under 300 ms with 100 requests and eight concurrent clients.
+3. Containerize the service, include `local_inference.py` in the image, bind Uvicorn to `0.0.0.0` inside Docker, publish port 8080 and repeat the checker.
+4. Implement the ROC AUC gate, deployment with automatic rollback, two Prometheus alerts and `NOTES.md`. Git, Terraform and CI/CD are additional practice after the local exercise.
