@@ -1,4 +1,4 @@
-# Local ONNX inference, golden validation and FastAPI serving
+# Local ONNX inference, FastAPI serving and Prometheus metrics
 
 Use this guide in PowerShell from the **mlops_project** folder. See [Model and validation concepts](z-understanding.md) for the reasoning behind each step and the [interview brief](README.md) for the requirements.
 
@@ -14,6 +14,8 @@ Use this guide in PowerShell from the **mlops_project** folder. See [Model and v
 | 6. Verify all versions | Each version passes its own 127 cases |
 | 7. FastAPI and Pydantic | Load the model once per worker and validate requests |
 | 8. Local API tests | Check health, identity, predictions, invalid input and version switching |
+| [9. Prometheus instrumentation](#9-instrument-fastapi-with-prometheus) | Measure HTTP traffic, latency and predictions |
+| [10. Local metrics tests](#10-test-prometheus-instrumentation-locally) | Verify counter changes for valid and invalid batches |
 
 ## 1. Prepare the environment
 
@@ -634,12 +636,271 @@ python -m uvicorn service.app:app --host 127.0.0.1 --port 8080
 - [ ] Missing, extra, incorrectly typed and out-of-range fields return 4xx.
 - [ ] Switching versions requires no Python edits. Version `1.0.0` is running again.
 
+## 9. Instrument FastAPI with Prometheus
+
+These examples reflect [service/app.py](service/app.py). **The instrumentation is already in place.** Review it here and continue to [Step 10](#10-test-prometheus-instrumentation-locally) for testing. Registering counters twice can prevent startup.
+
+> Python blocks belong inside `service/app.py`. PowerShell runs the test commands. Activating `.venv` selects an interpreter but leaves the terminal in PowerShell.
+
+```text
+HTTP request -> timer -> validation -> prediction endpoint
+                            |                 |
+                       invalid 422      count each label
+                            |                 |
+                            +-----------------+
+                                     |
+                         record status and duration
+
+GET /metrics -> generate_latest() -> Prometheus text output
+```
+
+### A. Import the client and define the metrics
+
+The service requirements include `prometheus-client`. Import `Response` alongside `JSONResponse`. Define the metrics once at module level, after `MODEL_DIR` and before the Pydantic classes.
+
+```python
+from fastapi.responses import JSONResponse, Response
+import time
+from prometheus_client import (
+    Counter,
+    Histogram,
+    generate_latest,
+    CONTENT_TYPE_LATEST
+)
+```
+
+```python
+HTTP_REQUESTS = Counter(
+    "http_requests_total",
+    "Total number of HTTP requests",
+    ["method", "endpoint", "status_code"]
+)
+
+HTTP_REQUEST_DURATION = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request processing duration in seconds",
+    ["method", "endpoint"],
+    buckets=(
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.2,
+        0.3,
+        0.5,
+        1.0,
+        2.0,
+        5.0
+    )
+)
+
+MODEL_PREDICTIONS = Counter(
+    "model_predictions_total",
+    "Total number of predictions grouped by label",
+    ["label"]
+)
+
+# Initialize prediction counters
+MODEL_PREDICTIONS.labels(label="0")
+MODEL_PREDICTIONS.labels(label="1")
+```
+
+| Metric | Type | What it measures |
+| --- | --- | --- |
+| `http_requests_total` | Counter | Requests by method, endpoint and status |
+| `http_request_duration_seconds` | Histogram | Elapsed seconds by method and endpoint |
+| `model_predictions_total` | Counter | Accounts scored by label, 0 low risk and 1 high risk |
+
+The two `.labels(...)` calls initialize zero-valued series when Uvicorn imports the module. Only `.inc()` adds to the count. You do not run `MODEL_PREDICTIONS.labels(...)` at the PowerShell prompt.
+
+A histogram exposes `_count` for the number of observations, `_sum` for total elapsed seconds and cumulative `_bucket` series. The 0.3-second bucket includes observations up to 300 ms. The supplied checker measures end-to-end client latency separately.
+
+### B. Measure requests in middleware
+
+Place the middleware after `app = FastAPI(...)`.
+
+```python
+@app.middleware("http")
+async def monitor_requests(request: Request, call_next):
+
+    if request.url.path == "/metrics":
+        return await call_next(request)
+
+    start_time = time.perf_counter()
+
+    status_code = 500
+
+    try:
+        response = await call_next(request)
+        request_id = request.headers.get("X-Request-ID")
+
+        if request_id:
+            response.headers["X-Request-ID"] = request_id
+
+        status_code = response.status_code
+
+        return response
+
+    finally:
+        duration = time.perf_counter() - start_time
+
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", "unmatched")
+
+        HTTP_REQUESTS.labels(
+            method=request.method,
+            endpoint=endpoint,
+            status_code=str(status_code)
+        ).inc()
+
+        HTTP_REQUEST_DURATION.labels(
+            method=request.method,
+            endpoint=endpoint
+        ).observe(duration)
+```
+
+- Excluding `/metrics` prevents Prometheus scrapes from inflating application traffic.
+- `time.perf_counter()` measures elapsed time while `call_next` runs validation and the handler.
+- `finally` records observations even when an exception escapes. The default status remains 500 in that case.
+- Route templates and `unmatched` keep label values predictable. Echo `X-Request-ID` in the response for correlation. Using unique IDs as metric labels would create a new time series per request.
+
+### C. Increment once per prediction
+
+The end of `predict_endpoint()` follows the list of validated predictions.
+
+```python
+    for prediction in predictions:
+        MODEL_PREDICTIONS.labels(label=str(prediction.label)).inc()
+
+    return PredictResponse(
+        model_name=model_card["model_name"],
+        model_version=model_card["model_version"],
+        predictions=predictions
+    )
+```
+
+Keep `.inc()` indented **inside the loop** and `return` **outside the loop**. One two-account request produces one duration observation and two prediction increments. Validation errors produce no predictions.
+
+### D. Expose metrics
+
+```python
+@app.get("/metrics", include_in_schema=False)
+def metrics():
+    return Response(
+        content=generate_latest(),
+        headers={
+            "Content-Type": CONTENT_TYPE_LATEST
+        }
+    )
+```
+
+`generate_latest()` serializes the registry in Prometheus text format. `include_in_schema=False` hides this endpoint from Swagger UI. You can still visit it directly.
+
+## 10. Test Prometheus instrumentation locally
+
+You only need FastAPI for these tests. The Prometheus server can be configured later.
+
+### Terminal 1 — Start the baseline
+
+Stop the previous Uvicorn process with **Ctrl+C** if it is still using port 8080.
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+.\.venv\Scripts\Activate.ps1
+$env:MODEL_DIR = (Resolve-Path .\models\1.0.0).Path
+python -m uvicorn service.app:app --host 127.0.0.1 --port 8080 --reload
+```
+
+Wait for startup to complete. Use one worker and avoid editing Python files during the test. A reload resets the in-memory counters.
+
+### Terminal 2 — Record the starting values
+
+Keep this terminal open for the remaining commands. Visit [the metrics endpoint](http://127.0.0.1:8080/metrics) or use the helper below to fetch a fresh snapshot each time.
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+$base = 'http://127.0.0.1:8080'
+Invoke-RestMethod "$base/v1/model"
+
+function Show-RiskMetrics {
+    $metrics = (Invoke-WebRequest -UseBasicParsing -Uri "$base/metrics").Content
+    $metrics -split "\n" | Select-String '^model_predictions_total|^http_(requests_total|request_duration_seconds_count).*endpoint="/v1/predict"'
+}
+
+Show-RiskMetrics
+```
+
+Confirm version `1.0.0`. Before the first prediction, expect the initialized series below.
+
+```text
+model_predictions_total{label="0"} 0.0
+model_predictions_total{label="1"} 0.0
+```
+
+The prediction route's HTTP series appear after its first request. If you already sent traffic, compare **changes** from your starting values.
+
+### Send ten valid requests
+
+```powershell
+$body = Get-Content .\data\sample_request.json -Raw
+1..10 | ForEach-Object {
+    $result = Invoke-RestMethod -Uri "$base/v1/predict" -Method Post -ContentType 'application/json' -Body $body
+    if ($result.predictions.Count -ne 2) { throw "Expected two predictions" }
+}
+Show-RiskMetrics
+```
+
+The sample contains one low-risk account and one high-risk account for the baseline model.
+
+| Series | Expected increase |
+| --- | ---: |
+| `http_requests_total` for POST `/v1/predict` with status 200 | 10 |
+| `http_request_duration_seconds_count` for POST `/v1/predict` | 10 |
+| `model_predictions_total` with label 0 | 10 |
+| `model_predictions_total` with label 1 | 10 |
+
+### Check rejected traffic
+
+```powershell
+try {
+    Invoke-RestMethod -Uri "$base/v1/predict" -Method Post -ContentType 'application/json' -Body '{"instances":[]}'
+    throw "Expected rejection of an empty batch"
+} catch {
+    if ([int]$_.Exception.Response.StatusCode -ne 422) { throw }
+    "Received the expected HTTP 422"
+}
+Show-RiskMetrics
+```
+
+The 422 counter and duration count should each increase by one. Both prediction counters should stay unchanged because validation rejected the request before inference.
+
+### Verify the optional request ID
+
+```powershell
+$headers = @{ 'X-Request-ID' = 'request-123' }
+$response = Invoke-WebRequest -UseBasicParsing -Uri "$base/v1/predict" -Method Post -ContentType 'application/json' -Headers $headers -Body $body
+$response.Headers['X-Request-ID']
+Show-RiskMetrics
+```
+
+Expect `request-123`. This sends one more valid request. Starting from zero with no other prediction traffic, the full sequence should produce **11 successful prediction requests, 1 rejected request, 12 latency observations and 22 predictions** split equally between the two labels.
+
+### Completion checklist
+
+- [ ] `/metrics` returns text with both initialized label series.
+- [ ] Ten valid sample requests produce twenty predictions.
+- [ ] The rejected batch changes only the HTTP measurements.
+- [ ] The response echoes the request ID.
+- [ ] Repeated metrics scrapes leave the prediction counts unchanged.
+
 ## Next phases
 
-1. Add `/metrics` with request counts, request duration and prediction counts by label. Optionally echo `X-Request-ID`.
-2. Run the supplied checker from a second terminal with the virtual environment active. Before metrics exist, the metrics check will fail.
+1. Restart Uvicorn without `--reload` for the load test.
+2. Run the supplied checker from Terminal 2 with the virtual environment active.
 
    ```powershell
+   .\.venv\Scripts\Activate.ps1
    python .\tools\validate_endpoint.py --base-url http://127.0.0.1:8080
    $LASTEXITCODE
    ```

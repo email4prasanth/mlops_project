@@ -1,10 +1,3 @@
-"""txn-risk-scorer inference service: starter skeleton.
-
-Use it, change it completely, or start from scratch. The API contract is in ~/kit/README.md.
-Run it on the host while you develop (from this folder):
-
-    MODEL_DIR=~/kit/models/1.0.0 ~/venv/bin/uvicorn app:app --host 0.0.0.0 --port 8080
-"""
 # Step- 1 update library
 import os
 from pathlib import Path
@@ -12,10 +5,18 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
-
 from local_inference import ROOT, load_model, predict
+
+# Step 12 — Import Prometheus libraries
+import time
+from prometheus_client import (
+    Counter,
+    Histogram,
+    generate_latest,
+    CONTENT_TYPE_LATEST
+)
 
 # Step-2 Configure model directory
 MODEL_DIR = Path(
@@ -24,6 +25,42 @@ MODEL_DIR = Path(
         ROOT / "models" / "1.0.0"
     )
 )  # folder with model.onnx and model_card.json
+
+# Step 13 — Define metrics
+HTTP_REQUESTS = Counter(
+    "http_requests_total",
+    "Total number of HTTP requests",
+    ["method", "endpoint", "status_code"]
+)
+
+HTTP_REQUEST_DURATION = Histogram(
+    "http_request_duration_seconds",
+    "HTTP request processing duration in seconds",
+    ["method", "endpoint"],
+    buckets=(
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.2,
+        0.3,
+        0.5,
+        1.0,
+        2.0,
+        5.0
+    )
+)
+
+MODEL_PREDICTIONS = Counter(
+    "model_predictions_total",
+    "Total number of predictions grouped by label",
+    ["label"]
+)
+
+# Initialize prediction counters
+MODEL_PREDICTIONS.labels(label="0")
+MODEL_PREDICTIONS.labels(label="1")
 
 # Step -3 Implement Pydantic validation- Define the input schema
 
@@ -118,6 +155,46 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+# Step 14 Implement FastAPI middleware — Add middleware 
+@app.middleware("http")
+async def monitor_requests(request: Request, call_next):
+
+    if request.url.path == "/metrics":
+        return await call_next(request)
+
+    start_time = time.perf_counter()
+
+    status_code = 500
+
+    try:
+        response = await call_next(request)
+        request_id = request.headers.get("X-Request-ID")
+
+        if request_id:
+            response.headers["X-Request-ID"] = request_id
+
+        status_code = response.status_code
+
+        return response
+
+    finally:
+        duration = time.perf_counter() - start_time
+
+        route = request.scope.get("route")
+        endpoint = getattr(route, "path", "unmatched")
+
+        HTTP_REQUESTS.labels(
+            method=request.method,
+            endpoint=endpoint,
+            status_code=str(status_code)
+        ).inc()
+
+        HTTP_REQUEST_DURATION.labels(
+            method=request.method,
+            endpoint=endpoint
+        ).observe(duration)
+
+
 # Step-8 Implement application startup — Handle invalid requests
 @app.exception_handler(RequestValidationError)
 async def validation_error_handler(
@@ -149,7 +226,6 @@ def healthz(request: Request):
     return {"status": "healthy"}
 
 # Step 10 Implement REST API endpoints — Model information endpoint
-@app.get("/v1/model")
 @app.get("/v1/model")
 def model_info(request: Request):
 
@@ -197,6 +273,10 @@ def predict_endpoint(
         )
     ]
 
+    # Step 15 — Count each prediction in the batch by its label.
+    for prediction in predictions:
+        MODEL_PREDICTIONS.labels(label=str(prediction.label)).inc()
+
     return PredictResponse(
         model_name=model_card["model_name"],
         model_version=model_card["model_version"],
@@ -204,7 +284,13 @@ def predict_endpoint(
     )
 
 
-@app.get("/metrics")
+
+@app.get("/metrics", include_in_schema=False)
 def metrics():
-    # TODO: Prometheus metrics (prometheus_client is installed in ~/venv)
-    return JSONResponse({"status": "not implemented"}, status_code=501)
+    return Response(
+        content=generate_latest(),
+        headers={
+            "Content-Type": CONTENT_TYPE_LATEST
+        }
+    )
+
