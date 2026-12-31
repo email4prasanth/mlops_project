@@ -22,6 +22,7 @@ Use this guide in PowerShell from the **mlops_project** folder. See [Model and v
 | [14. Release gate](#14-build-the-release-gate) | Score both candidates without switching the live model |
 | [15. Deployment](#15-automate-deployment-and-rollback) | Gate, switch, validate and recover |
 | [16. Deployment tests](#16-demonstrate-safe-deployment) | Prove blocking and rollback before promotion |
+| [17. Prometheus server](#17-configure-the-prometheus-server) | Scrape both targets and verify prediction metrics |
 
 ## 1. Prepare the environment
 
@@ -1286,9 +1287,9 @@ if __name__ == "__main__":
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8080/v1/model
-python .\gate.py 1.1.0
+.\.venv\Scripts\python.exe .\gate.py 1.1.0
 $LASTEXITCODE
-python .\gate.py 1.2.0
+.\.venv\Scripts\python.exe .\gate.py 1.2.0
 $LASTEXITCODE
 ```
 
@@ -1300,8 +1301,8 @@ Choose the highest-AUC eligible version, including the baseline. If the baseline
 
 | Candidate | Live version | Candidate AUC | Live AUC | Drop | Verdict and reason |
 | --- | --- | --- | --- | --- | --- |
-| 1.1.0 | 1.0.0 | | | | |
-| 1.2.0 | 1.0.0 | | | | |
+| 1.1.0 | 1.0.0 | 0.909843 | 0.911713 | 0.001871 | PROMOTE. Both policy limits met |
+| 1.2.0 | 1.0.0 | 0.700235 | 0.911713 | 0.211478 | BLOCK. Failed both limits |
 
 - [ ] Both candidates were scored against the same live model and evaluation rows.
 - [ ] Each verdict includes the measured AUC and applicable thresholds.
@@ -1310,7 +1311,7 @@ Choose the highest-AUC eligible version, including the baseline. If the baseline
 
 ## 15. Automate deployment and rollback
 
-**Interview Part 3.** Create `deploy.py` alongside `gate.py`. This exercise assumes one deployment at a time, a running baseline named `txn-risk-scorer`, the Step 13 port binding and an unchanged application image. Run it on the Docker host. No Docker SDK is needed.
+**Interview Part 3.** Review [deploy.py](deploy.py) alongside [gate.py](gate.py). This exercise assumes one deployment at a time, a running baseline named `txn-risk-scorer`, the Step 13 port binding and an unchanged application image. Run it on the Docker host. No Docker SDK is needed.
 
 ### A. Confirm the baseline
 
@@ -1331,9 +1332,9 @@ Confirm port 8080 belongs to this container. Save your actual gate verdicts from
 4. Check the requested version and digest explicitly. The supplied checker selects golden cases using the version the API reports, so a healthy but wrong version could otherwise pass.
 5. Run the unmodified endpoint checker. On success give the candidate the stable container name. On failure remove only the candidate, restart the original container and validate it again.
 
-### C. Create deploy.py
+### C. Review the complete deployment script
 
-Combine these three Python blocks in order. The first block wraps Docker commands and checks the actual HTTP service.
+The script below matches the implementation used for the rollback exercise. Keep the command-line entry point at the end. Without it Python only defines the functions and may exit successfully without deploying anything.
 
 ```python
 import argparse
@@ -1380,32 +1381,34 @@ def validate():
          "--base-url", BASE],
         check=True, timeout=180,
     )
-```
 
-`sys.executable` keeps the gate and checker on the same interpreter as `deploy.py`. This avoids the earlier PowerShell issue where `python` selected the global Python 3.15 installation.
 
-The second block performs the switch. Docker IDs remain stable across renames. The old container keeps its original environment, model mount and restart policy.
-
-```python
-def deploy(version, simulate_failure):
+def deploy(version, simulate_failure=False):
     previous = live_model()
     gate = subprocess.run([sys.executable, str(ROOT / "gate.py"), version])
     if gate.returncode:
         print("No switch. Live:", live_model()["model_version"])
         return 1
 
-    old = json.loads(docker("inspect", NAME))[0]
+    old = json.loads(docker("container", "inspect", NAME))[0]
     old_id = old["Id"]
-    ports = old["NetworkSettings"]["Ports"].get("8080/tcp") or []
-    if not old["State"]["Running"] or not any(p["HostPort"] == "8080" for p in ports):
-        raise RuntimeError("Expected the running Step 13 container on port 8080")
-    if live_model() != previous:
-        raise RuntimeError("Live identity changed during the gate. Retry.")
+    bindings = old["NetworkSettings"]["Ports"].get("8080/tcp") or []
+    if not old["State"]["Running"] or not any(
+        p["HostPort"] == "8080" and p["HostIp"] == "127.0.0.1" for p in bindings
+    ):
+        raise RuntimeError("Expected txn-risk-scorer on 127.0.0.1:8080")
 
     folder = ROOT / "models" / version
-    card = json.loads((folder / "model_card.json").read_text())
-    expected = {"model_name": card["model_name"], "model_version": version,
-                "sha256": card["artifact"]["sha256"]}
+    card = json.loads((folder / "model_card.json").read_text(encoding="utf-8"))
+    expected = {
+        "model_name": card["model_name"],
+        "model_version": version,
+        "sha256": card["artifact"]["sha256"],
+    }
+    if live_model() != previous:
+        raise RuntimeError("Live identity changed during evaluation. Retry.")
+
+    # Prepare the new container before interrupting the existing service.
     token = uuid4().hex[:10]
     backup = f"{NAME}-previous-{token}"
     candidate = docker(
@@ -1414,104 +1417,362 @@ def deploy(version, simulate_failure):
         "--mount", f"type=bind,source={folder},target=/models/current,readonly",
         "-e", "MODEL_DIR=/models/current", old["Image"],
     )
-
-    renamed = False
     try:
+        print(f"Switching {previous['model_version']} -> {version}", flush=True)
         docker("stop", old_id)
         docker("start", candidate)
         wait_ready(expected)
         validate()
         if simulate_failure:
-            raise RuntimeError("Practice failure after candidate validation")
+            raise RuntimeError("Simulated failure after validation")
         docker("rename", old_id, backup)
-        renamed = True
         docker("rename", candidate, NAME)
     except (Exception, KeyboardInterrupt) as error:
-        print("Switch failed:", error, flush=True)
-        print("Restoring original container", old_id, flush=True)
+        print("Switch failed. Restoring original container:", error, flush=True)
         try:
             docker("rm", "-f", candidate)
-            if renamed:
+            original = json.loads(docker("container", "inspect", old_id))[0]
+            if original["Name"] != "/" + NAME:
                 docker("rename", old_id, NAME)
-            docker("start", old_id)
+            if not original["State"]["Running"]:
+                docker("start", old_id)
             wait_ready(previous)
             validate()
         except (Exception, KeyboardInterrupt) as recovery_error:
-            print("ROLLBACK UNVERIFIED:", recovery_error)
-            print("Inspect original ID:", old_id, "candidate ID:", candidate)
+            print("ROLLBACK UNVERIFIED:", recovery_error, file=sys.stderr)
+            print("Original ID:", old_id, "Candidate ID:", candidate, file=sys.stderr)
             return 2
         print("ROLLBACK verified. Live:", previous["model_version"])
         return 1
 
     print("DEPLOYED:", version, "Stopped backup:", backup)
     return 0
-```
 
-The final block exposes the command-line interface. The practice flag deliberately takes the failure path after the real checker runs. It does not change the model, the policy or the checker.
 
-```python
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def main():
+    parser = argparse.ArgumentParser(description="Gate and deploy a local model version.")
     parser.add_argument("version", choices=VERSIONS)
-    parser.add_argument("--simulate-failure", action="store_true")
+    parser.add_argument("--simulate-failure", action="store_true",
+                        help="Exercise rollback after candidate validation")
     args = parser.parse_args()
-    raise SystemExit(deploy(args.version, args.simulate_failure))
+    try:
+        return deploy(args.version, args.simulate_failure)
+    except Exception as error:
+        print("Deployment aborted:", error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
 ```
 
 ## 16. Demonstrate safe deployment
 
-Use the same PowerShell terminal. Run the rollback drill **before** the real promotion so you can verify recovery to the baseline.
+### A. Verified rollback from 1.1.0 to 1.0.0
 
-### A. Prove a blocked version leaves the container unchanged
-
-Only run this case if a candidate actually received `BLOCK` for quality. Resolve operational errors first.
+**Completed.** The following command deliberately triggered recovery after the candidate passed validation. Rerunning it temporarily switches the live model.
 
 ```powershell
-$blocked = Read-Host 'Enter the version that received BLOCK'
-$before = docker inspect --format '{{.Id}}' txn-risk-scorer
-& $py .\deploy.py $blocked
-$exit = $LASTEXITCODE
-$after = docker inspect --format '{{.Id}}' txn-risk-scorer
-"Exit=$exit Same container=$($before -eq $after)"
+$py = '.\.venv\Scripts\python.exe'
+& $py .\deploy.py 1.1.0 --simulate-failure
+$LASTEXITCODE
+docker ps
 Invoke-RestMethod http://127.0.0.1:8080/v1/model
 ```
 
-Expect the gate reason, exit 1, the original ID and the same live version.
+The gate allowed `1.1.0` because its ROC AUC exceeded 0.85 and the reported drop of 0.001871 was below 0.02. The gate calculates the drop before rounding the displayed scores. The candidate had a slightly lower AUC than the baseline.
 
-### B. Exercise automatic rollback
+| Measured result | Candidate 1.1.0 | Restored 1.0.0 |
+| --- | ---: | ---: |
+| Checks passed | 10/10 | 10/10 |
+| Failures / warnings | 0 / 0 | 0 / 0 |
+| Golden cases matched | 127/127 | 127/127 |
+| Requests / concurrency | 100 / 8 | 100 / 8 |
+| Requests per second | 468.3 | 487.8 |
+| P50 latency | 16.3 ms | 15.2 ms |
+| P95 latency | 21.6 ms | 24.1 ms |
+| P99 latency | 33.2 ms | 26.5 ms |
+| Request errors | 0 | 0 |
 
-Choose the best candidate that received `PROMOTE`. If no candidate qualifies, leave the baseline running and investigate the gate output. Never bypass the policy to force the drill.
+The script printed `ROLLBACK verified. Live: 1.0.0`. Docker showed the original container `6b76112a9e59` healthy again, and `/v1/model` confirmed version `1.0.0`. Exit code `1` correctly signaled a failed release even though recovery succeeded.
+
+### B. Evaluate 1.2.0
+
+Run this from the project root. The explicit interpreter avoids the earlier PowerShell issue where `python` selected the global Python installation.
 
 ```powershell
-$approved = Read-Host 'Enter the best eligible candidate version'
+$py = '.\.venv\Scripts\python.exe'
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+& $py .\gate.py 1.2.0
+$gateExit = $LASTEXITCODE
+"Gate exit code: $gateExit"
+```
+
+Confirm that the baseline is still `1.0.0` and record the printed AUC, drop and verdict in Step 14. Resolve any execution error before interpreting a block as a quality decision.
+
+### C. Test the block path only after a quality BLOCK
+
+Run this block only if the gate rejected `1.2.0` on quality. The deployment script runs the gate again. A fresh `PROMOTE` would authorize a real switch.
+
+```powershell
 $before = docker inspect --format '{{.Id}}' txn-risk-scorer
-& $py .\deploy.py $approved --simulate-failure
-$exit = $LASTEXITCODE
+& $py .\deploy.py 1.2.0
+$deployExit = $LASTEXITCODE
 $after = docker inspect --format '{{.Id}}' txn-risk-scorer
-"Exit=$exit Same container=$($before -eq $after)"
+"Exit=$deployExit Same container=$($before -eq $after)"
 Invoke-RestMethod http://127.0.0.1:8080/v1/model
 ```
 
-Confirm the candidate passed validation, the deliberate failure appeared, the original validator passed again and `ROLLBACK verified` was printed. Expect exit 1 because the release failed even though recovery succeeded. A gate rejection alone does not test rollback.
+Expect `BLOCK`, `No switch`, exit 1, the same container ID and version `1.0.0`. A blocked release stops before Docker changes anything. Rollback is needed only after a switch begins.
 
-### C. Deploy the best eligible model
+### D. Select the best eligible model
 
-Proceed only if the selected candidate is the best eligible version, including the current baseline. Omit the simulation flag.
+- If `1.2.0` is blocked or its AUC does not exceed the baseline, keep `1.0.0` live. It already outscored `1.1.0`.
+- If `1.2.0` passes and has the highest AUC, run the following real deployment without the simulation flag.
 
 ```powershell
-& $py .\deploy.py $approved
-$exit = $LASTEXITCODE
-"Deployment exit=$exit"
+& $py .\deploy.py 1.2.0
+$deployExit = $LASTEXITCODE
+"Deployment exit=$deployExit"
 docker ps -a --filter name=txn-risk-scorer
 Invoke-RestMethod http://127.0.0.1:8080/v1/model
 ```
 
-| Result | Meaning |
+| Result | Interpretation |
 | --- | --- |
-| `0` and `DEPLOYED` | Candidate passed the checker and owns the stable name |
-| `1` | Read the output to distinguish a blocked gate, a preflight error and a verified rollback |
-| `2` and `ROLLBACK UNVERIFIED` | Stop further deployments. Inspect both IDs, Docker logs and the port owner before attempting recovery |
+| `0` and `DEPLOYED` | Candidate passed validation. The old container remains stopped under a unique backup name. |
+| `1` | Check the output for a gate block, preflight error or verified rollback. |
+| `2` and `ROLLBACK UNVERIFIED` | Inspect both container IDs, logs and port ownership before retrying. Invalid command arguments can also return 2. |
 
-On success the previous container stays stopped under a unique backup name. Each successful practice run leaves another stopped backup. The script assumes the local Step 13 configuration. It does not handle concurrent deployments or a host crash mid-switch.
+### Interview evidence
 
-Record the live version, both gate verdicts, original and restored IDs, validation summaries and final exit code for the interview.
+- [x] Demonstrated candidate startup, validation and automatic rollback.
+- [x] Verified the original container ID, model identity and service health.
+- [x] Recorded the `1.2.0` gate rejection and reported deployment exit code 1.
+- [ ] Confirm the same container ID before and after the blocked attempt.
+- [x] Selected `1.0.0` with the highest eligible AUC of 0.911713. Version `1.1.0` passed with a lower score and `1.2.0` failed both limits.
+
+## 17. Configure the Prometheus server
+
+**Interview Part 4 · Local Docker setup.** FastAPI already exposes `/metrics`. Prometheus collects snapshots every 15 seconds, stores them in a time-series database and lets you query changes over time. The interview EC2 instance already runs Prometheus. Use these container setup instructions for local practice only.
+
+```text
+Browser -> 127.0.0.1:9090 -> prometheus -> /prometheus (named volume)
+                                  |
+                         mlops-network (Docker DNS)
+                                  |
+                                  +--> http://txn-risk-scorer:8080/metrics
+```
+
+### A. Check the baseline and connect the containers
+
+Run the PowerShell blocks in the same terminal. Start with the healthy `txn-risk-scorer` container from Step 16.
+
+```powershell
+Set-Location C:\Professional_Enhancment\DevOps_To_MLOps\mlops_project
+docker ps -a
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+docker network ls
+```
+
+If `mlops-network` already exists, reuse it. Connect the application only if it is missing from the network.
+
+```powershell
+if ('mlops-network' -notin (docker network ls --format '{{.Name}}')) {
+    docker network create mlops-network
+}
+$members = docker network inspect mlops-network --format '{{range .Containers}}{{println .Name}}{{end}}'
+if ('txn-risk-scorer' -notin $members) {
+    docker network connect mlops-network txn-risk-scorer
+}
+docker network inspect mlops-network
+```
+
+Check that `Containers` includes `txn-risk-scorer`. Docker DNS resolves that name on the shared network. Inside the Prometheus container, `localhost` points to Prometheus itself. Keep using `127.0.0.1:8080` from Windows.
+
+### B. Review the existing configuration
+
+[observability/prometheus.yml](observability/prometheus.yml) already contains the two scrape jobs. Do not append duplicate jobs.
+
+```yaml
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/rules/alerts.yml
+
+scrape_configs:
+
+  - job_name: "prometheus"
+    static_configs:
+      - targets:
+          - "localhost:9090"
+
+  - job_name: "txn-risk-scorer"
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - "txn-risk-scorer:8080"
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `scrape_interval` | Collect samples every 15 seconds |
+| `evaluation_interval` | Evaluate alert rules every 15 seconds |
+| `rule_files` | Read the rule file at its path inside the container |
+| `prometheus` | Monitor the server itself |
+| `txn-risk-scorer` | Collect the application's `/metrics` output using the interview job name |
+
+[observability/alerts.yml](observability/alerts.yml) currently has an empty `rules: []` list. That is expected until Step 18. The comment about `localhost:8080` in that file describes the interview host. The local Docker target is `txn-risk-scorer:8080`.
+
+### C. Prepare storage and validate the configuration
+
+```powershell
+$promConfig = (Resolve-Path .\observability\prometheus.yml).Path
+$alertConfig = (Resolve-Path .\observability\alerts.yml).Path
+$image = 'prom/prometheus:latest'
+docker volume create prometheus-data
+docker pull $image
+docker image ls prom/prometheus
+```
+
+The named volume preserves historical samples when the container is recreated. For repeatable builds, record the tested image digest and pin it in future runs.
+
+```powershell
+$mounts = @(
+    '--mount', "type=bind,source=$promConfig,target=/etc/prometheus/prometheus.yml,readonly",
+    '--mount', "type=bind,source=$alertConfig,target=/etc/prometheus/rules/alerts.yml,readonly"
+)
+docker run --rm --entrypoint /bin/promtool @mounts $image check config /etc/prometheus/prometheus.yml
+if ($LASTEXITCODE -ne 0) { throw 'Fix the configuration before starting Prometheus.' }
+```
+
+`@mounts` passes both read-only file mounts to Docker. Using the same mounts for validation and startup lets `promtool` check the rule file at the exact path Prometheus will read.
+
+### D. Start Prometheus
+
+For a fresh installation, run the following once. If `docker ps -a` already lists `prometheus`, inspect it first. Use `docker start prometheus` for a stopped container with the same configuration. Docker cannot create a second container with the same name.
+
+```powershell
+docker run -d `
+    --name prometheus `
+    --network mlops-network `
+    --restart unless-stopped `
+    -p 127.0.0.1:9090:9090 `
+    @mounts `
+    --mount 'type=volume,source=prometheus-data,target=/prometheus' `
+    $image `
+    --config.file=/etc/prometheus/prometheus.yml `
+    --storage.tsdb.path=/prometheus `
+    --web.enable-lifecycle
+```
+
+The lifecycle flag allows a configuration reload over HTTP. Keep the published port bound to loopback for this local exercise. The restart policy applies when the process exits unexpectedly.
+
+### E. Verify readiness and both scrape targets
+
+```powershell
+docker ps
+docker logs --tail 30 prometheus
+$prom = 'http://127.0.0.1:9090'
+Invoke-RestMethod "$prom/-/ready"
+```
+
+Wait for one or two scrape intervals, then open [Prometheus targets](http://127.0.0.1:9090/targets) or query the API.
+
+```powershell
+$targets = Invoke-RestMethod "$prom/api/v1/targets"
+$targets.data.activeTargets | Select-Object scrapeUrl, health, lastError
+```
+
+| Expected scrape URL | Health |
+| --- | --- |
+| `http://localhost:9090/metrics` | up |
+| `http://txn-risk-scorer:8080/metrics` | up |
+
+Readiness confirms the server can answer queries. Target health confirms it can collect metrics. If a target is down, inspect `lastError` before continuing.
+
+### F. Explore PromQL
+
+Enter these expressions individually in the [Prometheus query interface](http://127.0.0.1:9090/). The `up` metric comes from Prometheus. A value of 1 means the latest scrape succeeded. A value of 0 means it failed.
+
+| Question | PromQL |
+| --- | --- |
+| Which targets are reachable? | `up` |
+| Can Prometheus scrape FastAPI? | `up{job="txn-risk-scorer"}` |
+| How many requests reached each route and status? | `http_requests_total{job="txn-risk-scorer"}` |
+| How many accounts were scored per label? | `sum by (label) (model_predictions_total{job="txn-risk-scorer"})` |
+| How many low-risk predictions? | `model_predictions_total{job="txn-risk-scorer",label="0"}` |
+| How many high-risk predictions? | `model_predictions_total{job="txn-risk-scorer",label="1"}` |
+
+**Prediction requests per second over five minutes**
+
+```promql
+sum(rate(http_requests_total{job="txn-risk-scorer",endpoint="/v1/predict",method="POST"}[5m]))
+```
+
+**Estimated P95 request duration in milliseconds**
+
+```promql
+1000 * histogram_quantile(
+  0.95,
+  sum by (le) (
+    rate(http_request_duration_seconds_bucket{job="txn-risk-scorer",endpoint="/v1/predict",method="POST"}[5m])
+  )
+)
+```
+
+Keep `le` when aggregating buckets. The histogram estimates server-side latency. The Step 11 checker measures client-side latency directly. Rate queries need multiple scrapes, and P95 can return `NaN` when there are no recent observations.
+
+### G. Generate traffic and check the change
+
+Record the two prediction counters first. Run this sample only against the baseline version `1.0.0` for the expected split below.
+
+```powershell
+$body = Get-Content .\data\sample_request.json -Raw
+1..100 | ForEach-Object {
+    Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/predict' `
+        -Method Post -ContentType 'application/json' -Body $body -ErrorAction Stop | Out-Null
+    Start-Sleep -Milliseconds 200
+}
+Start-Sleep -Seconds 16
+```
+
+Repeat the queries after the next successful scrape. With no other prediction traffic or restarts, expect increases of **100 requests, 100 low-risk predictions and 100 high-risk predictions**. Each request contains two accounts. Earlier validation runs contribute to the total counts. This repeated sample tests monitoring and cannot establish the normal production risk distribution.
+
+### H. Preserve monitoring during future deployments
+
+The current [deploy.py](deploy.py) creates candidates on the default Docker network. Connecting today's container manually only affects that container. Before your next local model switch, add the network argument inside the existing `docker("create", ...)` call after creating `mlops-network`.
+
+```python
+candidate = docker(
+    "create", "--name", f"{NAME}-candidate-{token}",
+    "--network", "mlops-network",
+    "--restart", "unless-stopped", "-p", "127.0.0.1:8080:8080",
+    "--mount", f"type=bind,source={folder},target=/models/current,readonly",
+    "-e", "MODEL_DIR=/models/current", old["Image"],
+)
+```
+
+After a successful rename to `txn-risk-scorer`, check the target again. A scrape can fail temporarily while the old container is stopped and the candidate still has its temporary name. Keep the network argument specific to environments where this network exists.
+
+### Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Docker reports a duplicate container name | Inspect `docker ps -a` and reuse the existing container if configured correctly |
+| `no such host` for the application | Verify both names appear in `docker network inspect mlops-network` |
+| Connection refused | Check container logs, the internal port 8080 and Uvicorn binding `0.0.0.0` |
+| Target up but no prediction series | Verify `/metrics`, send a valid request and wait for another scrape |
+| Missing configuration after reopening PowerShell | Recreate the variables in C and E. Running containers keep their original mounts |
+
+### Completion checklist
+
+- [ ] Prometheus is ready on port 9090 and both targets report `up`.
+- [ ] The application query returns `1`.
+- [ ] The sample traffic increases both label counters as expected.
+- [ ] The rate and latency queries return observations after traffic.
+- [ ] Future candidate containers join `mlops-network`.
+
+**Next:** Step 18 covers the two interview alerts for service availability and abnormal prediction distribution.

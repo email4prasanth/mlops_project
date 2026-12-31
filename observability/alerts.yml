@@ -1,7 +1,36 @@
-# Part 4: add your alert rules here, then reload Prometheus:
-#   curl -X POST http://localhost:9090/-/reload
-# Prometheus scrapes your service as job "txn-risk-scorer" (target localhost:8080).
-# Check your rules at http://localhost:9090/rules and http://localhost:9090/alerts
 groups:
   - name: txn-risk-scorer
-    rules: []
+    rules:
+      # Allow a brief interruption while Docker switches model versions.
+      - alert: ServiceDown
+        expr: |
+          up{job="txn-risk-scorer"} == 0
+          or absent(up{job="txn-risk-scorer"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Check the risk scorer container and its metrics endpoint"
+          description: "Prometheus has been unable to scrape txn-risk-scorer for one minute. Check Docker logs and network connectivity."
+
+      # Flag extreme imbalance in either direction. Require enough traffic
+      # to avoid paging on a few accounts and ignore brief bursts.
+      - alert: AbnormalPredictionDistribution
+        expr: |
+          (
+            max by (job) (
+              sum by (job, label) (increase(model_predictions_total{job="txn-risk-scorer"}[5m]))
+            )
+            / sum by (job) (increase(model_predictions_total{job="txn-risk-scorer"}[5m]))
+            > 0.95
+          )
+          and on (job)
+          (sum by (job) (increase(model_predictions_total{job="txn-risk-scorer"}[5m])) >= 100)
+          and on (job)
+          (up{job="txn-risk-scorer"} == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Check the risk scorer's input mix and deployed model version"
+          description: "One label exceeds 95% of predictions in the last five minutes with at least 100 predictions. Check recent inputs and preprocessing."
