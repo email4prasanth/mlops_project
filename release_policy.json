@@ -1,0 +1,8 @@
+{
+  "description": "Promotion criteria a model version must meet before it may serve traffic.",
+  "eval_dataset": "data/eval.csv",
+  "label_column": "is_high_risk",
+  "score": "probabilities[:, 1] from the ONNX model, with features in model_card feature_order",
+  "min_roc_auc": 0.85,
+  "max_roc_auc_drop_vs_current": 0.02
+}

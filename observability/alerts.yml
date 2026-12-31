@@ -1,0 +1,7 @@
+# Part 4: add your alert rules here, then reload Prometheus:
+#   curl -X POST http://localhost:9090/-/reload
+# Prometheus scrapes your service as job "txn-risk-scorer" (target localhost:8080).
+# Check your rules at http://localhost:9090/rules and http://localhost:9090/alerts
+groups:
+  - name: txn-risk-scorer
+    rules: []

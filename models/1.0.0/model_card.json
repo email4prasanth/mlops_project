@@ -1,0 +1,201 @@
+{
+  "model_name": "txn-risk-scorer",
+  "model_version": "1.0.0",
+  "summary": "Scores the risk that a bank account is being used to pass funds through quickly. Trained on synthetic data for an interview exercise. Not a production model and not related to any RBIH system.",
+  "release_notes": "Baseline release.",
+  "artifact": {
+    "file": "model.onnx",
+    "format": "onnx",
+    "opset": {
+      "": 17,
+      "ai.onnx.ml": 3
+    },
+    "size_bytes": 33111,
+    "sha256": "0960c52f8105da3477b915008a1769f44c5f07079ae24e2c015a62fe8437b922"
+  },
+  "input": {
+    "tensor_name": "features",
+    "dtype": "float32",
+    "shape": [
+      "batch",
+      8
+    ],
+    "feature_order": [
+      {
+        "index": 0,
+        "name": "account_age_days",
+        "api_type": "int",
+        "min": 0,
+        "max": 20000,
+        "unit": "days",
+        "description": "Days since the account was opened"
+      },
+      {
+        "index": 1,
+        "name": "txn_count_24h",
+        "api_type": "int",
+        "min": 0,
+        "max": 10000,
+        "unit": "count",
+        "description": "Transactions in the last 24 hours"
+      },
+      {
+        "index": 2,
+        "name": "inbound_amount_24h",
+        "api_type": "float",
+        "min": 0.0,
+        "max": 1000000000.0,
+        "unit": "INR",
+        "description": "Total credits in the last 24 hours"
+      },
+      {
+        "index": 3,
+        "name": "outbound_amount_24h",
+        "api_type": "float",
+        "min": 0.0,
+        "max": 1000000000.0,
+        "unit": "INR",
+        "description": "Total debits in the last 24 hours"
+      },
+      {
+        "index": 4,
+        "name": "pct_outbound_within_1h",
+        "api_type": "float",
+        "min": 0.0,
+        "max": 1.0,
+        "unit": "ratio",
+        "description": "Share of inbound funds moved out within 1 hour"
+      },
+      {
+        "index": 5,
+        "name": "unique_counterparties_7d",
+        "api_type": "int",
+        "min": 0,
+        "max": 10000,
+        "unit": "count",
+        "description": "Distinct counterparties in the last 7 days"
+      },
+      {
+        "index": 6,
+        "name": "night_txn_ratio",
+        "api_type": "float",
+        "min": 0.0,
+        "max": 1.0,
+        "unit": "ratio",
+        "description": "Share of transactions between 00:00 and 05:00 IST"
+      },
+      {
+        "index": 7,
+        "name": "kyc_tier",
+        "api_type": "int",
+        "min": 0,
+        "max": 2,
+        "unit": "enum",
+        "description": "0 = full KYC, 1 = partial, 2 = minimal"
+      }
+    ]
+  },
+  "output": {
+    "label": {
+      "tensor_name": "label",
+      "dtype": "int64",
+      "shape": [
+        "batch"
+      ],
+      "description": "1 = high risk, 0 = low risk (argmax of probabilities)"
+    },
+    "probabilities": {
+      "tensor_name": "probabilities",
+      "dtype": "float32",
+      "shape": [
+        "batch",
+        2
+      ],
+      "description": "Column 1 is the risk score in [0, 1]"
+    }
+  },
+  "decision_threshold": 0.5,
+  "training": {
+    "algorithm": "GradientBoostingClassifier",
+    "hyperparameters": {
+      "n_estimators": 60,
+      "max_depth": 3,
+      "learning_rate": 0.1
+    },
+    "rows": 20000,
+    "positive_rate": 0.1379,
+    "data": "synthetic"
+  },
+  "validation_metrics": {
+    "computed_by": "training pipeline, held-out split",
+    "rows": 5000,
+    "roc_auc": 0.9019,
+    "precision_at_threshold": 0.7754,
+    "recall_at_threshold": 0.7504
+  },
+  "reference_stats": {
+    "account_age_days": {
+      "mean": 709.3973,
+      "std": 882.6942,
+      "p01": 4.0,
+      "p50": 448.0,
+      "p99": 4421.03
+    },
+    "txn_count_24h": {
+      "mean": 6.697,
+      "std": 6.8943,
+      "p01": 0.0,
+      "p50": 4.0,
+      "p99": 29.0
+    },
+    "inbound_amount_24h": {
+      "mean": 47554.0348,
+      "std": 135354.877,
+      "p01": 534.892,
+      "p50": 10537.585,
+      "p99": 618492.6831
+    },
+    "outbound_amount_24h": {
+      "mean": 35318.7636,
+      "std": 122969.1983,
+      "p01": 86.9644,
+      "p50": 3205.9551,
+      "p99": 566756.8562
+    },
+    "pct_outbound_within_1h": {
+      "mean": 0.2004,
+      "std": 0.2404,
+      "p01": 0.0016,
+      "p50": 0.1051,
+      "p99": 0.9254
+    },
+    "unique_counterparties_7d": {
+      "mean": 10.3071,
+      "std": 10.8292,
+      "p01": 1.0,
+      "p50": 6.0,
+      "p99": 44.0
+    },
+    "night_txn_ratio": {
+      "mean": 0.1496,
+      "std": 0.159,
+      "p01": 0.0013,
+      "p50": 0.0933,
+      "p99": 0.6987
+    },
+    "kyc_tier": {
+      "mean": 0.4295,
+      "std": 0.6464,
+      "p01": 0.0,
+      "p50": 0.0,
+      "p99": 2.0
+    }
+  },
+  "build": {
+    "scikit_learn": "1.9.1",
+    "skl2onnx": "1.20.0",
+    "onnx": "1.23.2",
+    "onnxruntime_tested": "1.32.0",
+    "python": "3.13.18"
+  }
+}

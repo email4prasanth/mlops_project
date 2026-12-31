@@ -1,0 +1,24 @@
+{
+  "instances": [
+    {
+      "account_age_days": 3650,
+      "txn_count_24h": 2,
+      "inbound_amount_24h": 15000.0,
+      "outbound_amount_24h": 4000.0,
+      "pct_outbound_within_1h": 0.02,
+      "unique_counterparties_7d": 3,
+      "night_txn_ratio": 0.0,
+      "kyc_tier": 0
+    },
+    {
+      "account_age_days": 9,
+      "txn_count_24h": 64,
+      "inbound_amount_24h": 920000.0,
+      "outbound_amount_24h": 905000.0,
+      "pct_outbound_within_1h": 0.97,
+      "unique_counterparties_7d": 71,
+      "night_txn_ratio": 0.55,
+      "kyc_tier": 2
+    }
+  ]
+}
