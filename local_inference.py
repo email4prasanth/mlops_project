@@ -10,21 +10,8 @@ parser = argparse.ArgumentParser()
 
 import hashlib
 
-parser.add_argument(
-    "--version",
-    type=str,
-    default="1.0.0",
-    choices=["1.0.0", "1.1.0", "1.2.0"]
-)
-
-args = parser.parse_args()
-
 # Define model paths
 ROOT = Path(__file__).resolve().parent
-MODEL_VERSION = args.version
-MODEL_DIR = ROOT / "models" / MODEL_VERSION
-MODEL_PATH = MODEL_DIR / "model.onnx"
-MODEL_CARD_PATH = MODEL_DIR / "model_card.json"
 SAMPLE_REQUEST_PATH = ROOT / "data" / "sample_request.json"
 
 def calculate_sha256(file_path: Path) -> str:
@@ -36,100 +23,86 @@ def calculate_sha256(file_path: Path) -> str:
 
     return sha256.hexdigest()
 
-# Read the model card
-with open(MODEL_CARD_PATH) as file:
-    model_card = json.load(file)
+def load_model(model_dir: Path):
+    model_path = model_dir / "model.onnx"
+    model_card_path = model_dir / "model_card.json"
 
-print("Model Name:", model_card["model_name"])
-print("Model Version:", model_card["model_version"])
-print("Input:", model_card["input"]["tensor_name"])
-print("Data Type:", model_card["input"]["dtype"])
-print("Shape:", model_card["input"]["shape"])
+    with open(model_card_path) as file:
+        model_card = json.load(file)
 
-# Compare the checksums
-expected_sha256 = model_card["artifact"]["sha256"]
-# expected_sha256 = "invalid_checksum_for_testing"
+    expected_sha256 = model_card["artifact"]["sha256"]
+    actual_sha256 = calculate_sha256(model_path)
 
-actual_sha256 = calculate_sha256(MODEL_PATH)
+    if expected_sha256 != actual_sha256:
+        raise ValueError("Model integrity verification failed")
 
-print("Expected SHA256:", expected_sha256)
-print("Actual SHA256:", actual_sha256)
-
-if expected_sha256 != actual_sha256:
-    raise ValueError(
-        f"Model integrity verification failed for {MODEL_VERSION}"
+    session = ort.InferenceSession(
+        str(model_path),
+        providers=["CPUExecutionProvider"]
     )
 
-print("Model integrity verification successful")
+    return session, model_card
 
-# Load the ONNX model
-session = ort.InferenceSession(
-    str(MODEL_PATH),
-    providers=["CPUExecutionProvider"]
-)
+def predict(session, model_card, instances):
 
-print("Model loaded successfully")
+    feature_order = sorted(
+        model_card["input"]["feature_order"],
+        key=lambda feature: feature["index"]
+    )
 
-# Inspect model inputs and outputs
-for input_info in session.get_inputs():
-    print("Input Name:", input_info.name)
-    print("Input Shape:", input_info.shape)
-    print("Input Type:", input_info.type)
+    feature_names = [
+        feature["name"]
+        for feature in feature_order
+    ]
 
-for output_info in session.get_outputs():
-    print("Output Name:", output_info.name)
-    print("Output Shape:", output_info.shape)
-    print("Output Type:", output_info.type)
+    features = np.array(
+        [
+            [instance[name] for name in feature_names]
+            for instance in instances
+        ],
+        dtype=np.float32
+    )
 
-# Read sample request
-with open(SAMPLE_REQUEST_PATH) as file:
-    request = json.load(file)
+    input_name = model_card["input"]["tensor_name"]
 
-instances = request["instances"]
+    labels, probabilities = session.run(
+        ["label", "probabilities"],
+        {input_name: features}
+    )
 
-print("Number of records:", len(instances))
-print(instances)
+    risk_scores = probabilities[:, 1]
 
-# Extract feature order, This is a particularly important MLOps concept.
-feature_order = sorted(
-    model_card["input"]["feature_order"],
-    key=lambda feature: feature["index"]
-)
+    return labels, risk_scores
 
-feature_names = [
-    feature["name"]
-    for feature in feature_order
-]
+def main():
+    parser = argparse.ArgumentParser()
 
-print("Feature Names:", feature_names)
+    parser.add_argument(
+        "--version",
+        default="1.0.0",
+        choices=["1.0.0", "1.1.0", "1.2.0"]
+    )
 
-# Convert JSON into a NumPy array
-features = np.array(
-    [
-        [instance[name] for name in feature_names]
-        for instance in instances
-    ],
-    dtype=np.float32
-)
+    args = parser.parse_args()
 
-print("Features:", features)
-print("Shape:", features.shape)
-print("Data Type:", features.dtype)
+    model_dir = ROOT / "models" / args.version
+    sample_request_path = ROOT / "data" / "sample_request.json"
 
-# Generate predictions
-input_name = model_card["input"]["tensor_name"]
+    session, model_card = load_model(model_dir)
 
-labels, probabilities = session.run(
-    None,
-    {input_name: features}
-)
+    with open(sample_request_path) as file:
+        request = json.load(file)
 
-print("Labels:", labels)
-print("Probabilities:", probabilities)
+    labels, risk_scores = predict(
+        session,
+        model_card,
+        request["instances"]
+    )
 
-# Extract risk scores
-risk_scores = probabilities[:, 1]
+    print("Model Version:", model_card["model_version"])
+    print("Labels:", labels)
+    print("Risk Scores:", risk_scores.round(4))
 
-print("Risk Scores:", risk_scores.round(4))
 
-# Test the failure scenario
+if __name__ == "__main__":
+    main()
