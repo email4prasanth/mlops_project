@@ -20,6 +20,8 @@ Use this guide in PowerShell from the **mlops_project** folder. See [Model and v
 | [12. Docker image](#12-package-the-service-with-docker) | Review the build context and image |
 | [13. Container testing](#13-test-the-docker-container) | Validate the mounted baseline |
 | [14. Release gate](#14-build-the-release-gate) | Score both candidates without switching the live model |
+| [15. Deployment](#15-automate-deployment-and-rollback) | Gate, switch, validate and recover |
+| [16. Deployment tests](#16-demonstrate-safe-deployment) | Prove blocking and rollback before promotion |
 
 ## 1. Prepare the environment
 
@@ -1294,7 +1296,7 @@ Copy both output lines into your notes **before** deploying. Exit `0` allows dep
 
 Choose the highest-AUC eligible version, including the baseline. If the baseline remains best, keep it live.
 
-### C. Record the verdicts and stop here
+### C. Record the verdicts before deployment
 
 | Candidate | Live version | Candidate AUC | Live AUC | Drop | Verdict and reason |
 | --- | --- | --- | --- | --- | --- |
@@ -1305,3 +1307,211 @@ Choose the highest-AUC eligible version, including the baseline. If the baseline
 - [ ] Each verdict includes the measured AUC and applicable thresholds.
 - [ ] Exit codes match the verdicts. Investigate any operational error before treating it as a quality failure.
 - [ ] Query `/v1/model` again and confirm that version `1.0.0` is still live. The gate makes no deployment changes.
+
+## 15. Automate deployment and rollback
+
+**Interview Part 3.** Create `deploy.py` alongside `gate.py`. This exercise assumes one deployment at a time, a running baseline named `txn-risk-scorer`, the Step 13 port binding and an unchanged application image. Run it on the Docker host. No Docker SDK is needed.
+
+### A. Confirm the baseline
+
+```powershell
+$py = '.\.venv\Scripts\python.exe'
+docker ps --filter name=txn-risk-scorer
+docker port txn-risk-scorer 8080/tcp
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+```
+
+Confirm port 8080 belongs to this container. Save your actual gate verdicts from Step 14. Do not assume the highest version number has the best AUC.
+
+### B. Understand the switch
+
+1. Capture the live identity and run `gate.py` with the same Python interpreter. A blocked gate leaves Docker untouched.
+2. Prepare a **stopped** candidate with the running container's image ID and a new read-only model mount. Creating it first catches configuration problems before downtime.
+3. Stop the old container, start the candidate and poll for readiness. Both use host port 8080, so a short interruption is expected.
+4. Check the requested version and digest explicitly. The supplied checker selects golden cases using the version the API reports, so a healthy but wrong version could otherwise pass.
+5. Run the unmodified endpoint checker. On success give the candidate the stable container name. On failure remove only the candidate, restart the original container and validate it again.
+
+### C. Create deploy.py
+
+Combine these three Python blocks in order. The first block wraps Docker commands and checks the actual HTTP service.
+
+```python
+import argparse
+import json
+import subprocess
+import sys
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
+from uuid import uuid4
+
+from gate import BASE, VERSIONS, live_model
+from local_inference import ROOT
+
+NAME = "txn-risk-scorer"
+
+
+def docker(*args):
+    return subprocess.check_output(["docker", *args], text=True).strip()
+
+
+def wait_ready(expected):
+    deadline = time.monotonic() + 45
+    last = "no response"
+    while time.monotonic() < deadline:
+        try:
+            with urlopen(BASE + "/healthz", timeout=2) as response:
+                if response.status != 200:
+                    raise RuntimeError("Health check failed")
+            actual = live_model()
+            if all(actual.get(k) == expected[k]
+                   for k in ("model_name", "model_version", "sha256")):
+                return
+            last = str(actual)
+        except (URLError, OSError, ValueError) as error:
+            last = str(error)
+        time.sleep(1)
+    raise RuntimeError(f"Readiness timeout. Last result: {last}")
+
+
+def validate():
+    subprocess.run(
+        [sys.executable, str(ROOT / "tools/validate_endpoint.py"),
+         "--base-url", BASE],
+        check=True, timeout=180,
+    )
+```
+
+`sys.executable` keeps the gate and checker on the same interpreter as `deploy.py`. This avoids the earlier PowerShell issue where `python` selected the global Python 3.15 installation.
+
+The second block performs the switch. Docker IDs remain stable across renames. The old container keeps its original environment, model mount and restart policy.
+
+```python
+def deploy(version, simulate_failure):
+    previous = live_model()
+    gate = subprocess.run([sys.executable, str(ROOT / "gate.py"), version])
+    if gate.returncode:
+        print("No switch. Live:", live_model()["model_version"])
+        return 1
+
+    old = json.loads(docker("inspect", NAME))[0]
+    old_id = old["Id"]
+    ports = old["NetworkSettings"]["Ports"].get("8080/tcp") or []
+    if not old["State"]["Running"] or not any(p["HostPort"] == "8080" for p in ports):
+        raise RuntimeError("Expected the running Step 13 container on port 8080")
+    if live_model() != previous:
+        raise RuntimeError("Live identity changed during the gate. Retry.")
+
+    folder = ROOT / "models" / version
+    card = json.loads((folder / "model_card.json").read_text())
+    expected = {"model_name": card["model_name"], "model_version": version,
+                "sha256": card["artifact"]["sha256"]}
+    token = uuid4().hex[:10]
+    backup = f"{NAME}-previous-{token}"
+    candidate = docker(
+        "create", "--name", f"{NAME}-candidate-{token}",
+        "--restart", "unless-stopped", "-p", "127.0.0.1:8080:8080",
+        "--mount", f"type=bind,source={folder},target=/models/current,readonly",
+        "-e", "MODEL_DIR=/models/current", old["Image"],
+    )
+
+    renamed = False
+    try:
+        docker("stop", old_id)
+        docker("start", candidate)
+        wait_ready(expected)
+        validate()
+        if simulate_failure:
+            raise RuntimeError("Practice failure after candidate validation")
+        docker("rename", old_id, backup)
+        renamed = True
+        docker("rename", candidate, NAME)
+    except (Exception, KeyboardInterrupt) as error:
+        print("Switch failed:", error, flush=True)
+        print("Restoring original container", old_id, flush=True)
+        try:
+            docker("rm", "-f", candidate)
+            if renamed:
+                docker("rename", old_id, NAME)
+            docker("start", old_id)
+            wait_ready(previous)
+            validate()
+        except (Exception, KeyboardInterrupt) as recovery_error:
+            print("ROLLBACK UNVERIFIED:", recovery_error)
+            print("Inspect original ID:", old_id, "candidate ID:", candidate)
+            return 2
+        print("ROLLBACK verified. Live:", previous["model_version"])
+        return 1
+
+    print("DEPLOYED:", version, "Stopped backup:", backup)
+    return 0
+```
+
+The final block exposes the command-line interface. The practice flag deliberately takes the failure path after the real checker runs. It does not change the model, the policy or the checker.
+
+```python
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("version", choices=VERSIONS)
+    parser.add_argument("--simulate-failure", action="store_true")
+    args = parser.parse_args()
+    raise SystemExit(deploy(args.version, args.simulate_failure))
+```
+
+## 16. Demonstrate safe deployment
+
+Use the same PowerShell terminal. Run the rollback drill **before** the real promotion so you can verify recovery to the baseline.
+
+### A. Prove a blocked version leaves the container unchanged
+
+Only run this case if a candidate actually received `BLOCK` for quality. Resolve operational errors first.
+
+```powershell
+$blocked = Read-Host 'Enter the version that received BLOCK'
+$before = docker inspect --format '{{.Id}}' txn-risk-scorer
+& $py .\deploy.py $blocked
+$exit = $LASTEXITCODE
+$after = docker inspect --format '{{.Id}}' txn-risk-scorer
+"Exit=$exit Same container=$($before -eq $after)"
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+```
+
+Expect the gate reason, exit 1, the original ID and the same live version.
+
+### B. Exercise automatic rollback
+
+Choose the best candidate that received `PROMOTE`. If no candidate qualifies, leave the baseline running and investigate the gate output. Never bypass the policy to force the drill.
+
+```powershell
+$approved = Read-Host 'Enter the best eligible candidate version'
+$before = docker inspect --format '{{.Id}}' txn-risk-scorer
+& $py .\deploy.py $approved --simulate-failure
+$exit = $LASTEXITCODE
+$after = docker inspect --format '{{.Id}}' txn-risk-scorer
+"Exit=$exit Same container=$($before -eq $after)"
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+```
+
+Confirm the candidate passed validation, the deliberate failure appeared, the original validator passed again and `ROLLBACK verified` was printed. Expect exit 1 because the release failed even though recovery succeeded. A gate rejection alone does not test rollback.
+
+### C. Deploy the best eligible model
+
+Proceed only if the selected candidate is the best eligible version, including the current baseline. Omit the simulation flag.
+
+```powershell
+& $py .\deploy.py $approved
+$exit = $LASTEXITCODE
+"Deployment exit=$exit"
+docker ps -a --filter name=txn-risk-scorer
+Invoke-RestMethod http://127.0.0.1:8080/v1/model
+```
+
+| Result | Meaning |
+| --- | --- |
+| `0` and `DEPLOYED` | Candidate passed the checker and owns the stable name |
+| `1` | Read the output to distinguish a blocked gate, a preflight error and a verified rollback |
+| `2` and `ROLLBACK UNVERIFIED` | Stop further deployments. Inspect both IDs, Docker logs and the port owner before attempting recovery |
+
+On success the previous container stays stopped under a unique backup name. Each successful practice run leaves another stopped backup. The script assumes the local Step 13 configuration. It does not handle concurrent deployments or a host crash mid-switch.
+
+Record the live version, both gate verdicts, original and restored IDs, validation summaries and final exit code for the interview.
